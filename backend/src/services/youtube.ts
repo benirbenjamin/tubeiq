@@ -1,0 +1,502 @@
+import { google } from "googleapis";
+import type { OAuth2Client } from "google-auth-library";
+import { env } from "../config/env.js";
+import { prisma } from "../lib/prisma.js";
+import { encrypt, decrypt } from "../lib/crypto.js";
+import { logger } from "../lib/logger.js";
+
+export const YOUTUBE_SCOPES = [
+  "https://www.googleapis.com/auth/youtube",
+  "https://www.googleapis.com/auth/yt-analytics.readonly",
+  "openid",
+  "email",
+  "profile",
+];
+
+export function createOAuthClient(): OAuth2Client {
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REDIRECT_URI) {
+    throw new Error("Google OAuth is not configured");
+  }
+  return new google.auth.OAuth2(
+    env.GOOGLE_CLIENT_ID,
+    env.GOOGLE_CLIENT_SECRET,
+    env.GOOGLE_REDIRECT_URI,
+  );
+}
+
+export function getAuthUrl(state: string) {
+  const client = createOAuthClient();
+  return client.generateAuthUrl({
+    access_type: "offline",
+    prompt: "consent",
+    include_granted_scopes: true,
+    scope: YOUTUBE_SCOPES,
+    state,
+  });
+}
+
+export interface GoogleIdentity {
+  sub: string;
+  email?: string;
+  name?: string;
+  picture?: string;
+}
+
+export async function exchangeCodeForTokens(code: string) {
+  const client = createOAuthClient();
+  const { tokens } = await client.getToken(code);
+  client.setCredentials(tokens);
+
+  let identity: GoogleIdentity = { sub: "" };
+  try {
+    const oauth2 = google.oauth2({ version: "v2", auth: client });
+    const { data } = await oauth2.userinfo.get();
+    identity = {
+      sub: data.id ?? "",
+      email: data.email ?? undefined,
+      name: data.name ?? undefined,
+      picture: data.picture ?? undefined,
+    };
+  } catch (err) {
+    logger.warn({ err }, "Could not fetch Google identity");
+  }
+
+  return {
+    tokens,
+    identity,
+    accessToken: tokens.access_token ?? "",
+    refreshToken: tokens.refresh_token ?? "",
+    expiryDate: tokens.expiry_date ?? null,
+    scope: tokens.scope ?? "",
+  };
+}
+
+/** Returns an OAuth2 client with (refreshed) credentials for a connection. */
+export async function getAuthedClient(connectionId: string): Promise<OAuth2Client> {
+  const conn = await prisma.youTubeConnection.findUnique({ where: { id: connectionId } });
+  if (!conn || conn.revoked) throw new Error("YouTube connection not found or revoked");
+
+  const client = createOAuthClient();
+  client.setCredentials({
+    access_token: decrypt(conn.accessToken),
+    refresh_token: conn.refreshToken ? decrypt(conn.refreshToken) : undefined,
+    expiry_date: conn.tokenExpiry ? conn.tokenExpiry.getTime() : undefined,
+  });
+
+  const needsRefresh =
+    !conn.tokenExpiry || conn.tokenExpiry.getTime() - Date.now() < 60 * 1000;
+
+  if (needsRefresh && conn.refreshToken) {
+    try {
+      const { credentials } = await client.refreshAccessToken();
+      client.setCredentials(credentials);
+      await prisma.youTubeConnection.update({
+        where: { id: conn.id },
+        data: {
+          accessToken: encrypt(credentials.access_token ?? decrypt(conn.accessToken)),
+          tokenExpiry: credentials.expiry_date
+            ? new Date(credentials.expiry_date)
+            : conn.tokenExpiry,
+        },
+      });
+    } catch (err) {
+      logger.error({ err, connectionId }, "Failed to refresh Google access token");
+      throw new Error("Google authorization expired. Please reconnect your channel.");
+    }
+  }
+
+  return client;
+}
+
+export async function revokeConnection(connectionId: string) {
+  const conn = await prisma.youTubeConnection.findUnique({ where: { id: connectionId } });
+  if (!conn) return;
+  try {
+    const client = await getAuthedClient(connectionId);
+    const token = decrypt(conn.accessToken);
+    await client.revokeToken(token);
+  } catch (err) {
+    logger.warn({ err }, "Token revoke failed (continuing)");
+  }
+  await prisma.youTubeConnection.update({
+    where: { id: connectionId },
+    data: { revoked: true },
+  });
+}
+
+// ===========================================================================
+// DATA API
+// ===========================================================================
+
+export interface ChannelSnapshot {
+  youtubeId: string;
+  title: string;
+  handle?: string;
+  description?: string;
+  avatarUrl?: string;
+  bannerUrl?: string;
+  subscriberCount: number;
+  viewCount: number;
+  videoCount: number;
+  keywords?: string;
+  country?: string;
+  uploadsPlaylistId?: string;
+}
+
+export async function fetchMyChannels(connectionId: string): Promise<ChannelSnapshot[]> {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  const { data } = await youtube.channels.list({
+    part: ["snippet", "statistics", "contentDetails", "brandingSettings"],
+    mine: true,
+    maxResults: 50,
+  });
+
+  return (data.items ?? []).map((c) => ({
+    youtubeId: c.id!,
+    title: c.snippet?.title ?? "Untitled channel",
+    handle: c.snippet?.customUrl ?? undefined,
+    description: c.snippet?.description ?? undefined,
+    avatarUrl: c.snippet?.thumbnails?.high?.url ?? c.snippet?.thumbnails?.default?.url ?? undefined,
+    bannerUrl: (c.brandingSettings as any)?.image?.bannerExternalUrl ?? undefined,
+    subscriberCount: Number(c.statistics?.subscriberCount ?? 0),
+    viewCount: Number(c.statistics?.viewCount ?? 0),
+    videoCount: Number(c.statistics?.videoCount ?? 0),
+    keywords: (c.brandingSettings as any)?.channel?.keywords ?? undefined,
+    country: c.snippet?.country ?? undefined,
+    uploadsPlaylistId: c.contentDetails?.relatedPlaylists?.uploads ?? undefined,
+  }));
+}
+
+export async function listUploadVideoIds(
+  connectionId: string,
+  uploadsPlaylistId: string,
+): Promise<string[]> {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const { data } = await youtube.playlistItems.list({
+      part: ["contentDetails"],
+      playlistId: uploadsPlaylistId,
+      maxResults: 50,
+      pageToken,
+    });
+    for (const item of data.items ?? []) {
+      const vid = item.contentDetails?.videoId;
+      if (vid) ids.push(vid);
+    }
+    pageToken = data.nextPageToken ?? undefined;
+  } while (pageToken);
+
+  return ids;
+}
+
+export interface VideoSnapshot {
+  youtubeId: string;
+  title: string;
+  description?: string;
+  thumbnailUrl?: string;
+  publishedAt?: Date;
+  durationSeconds: number;
+  tags: string[];
+  categoryId?: string;
+  viewCount: number;
+  likeCount: number;
+  commentCount: number;
+}
+
+function parseDuration(iso?: string | null): number {
+  if (!iso) return 0;
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso);
+  if (!m) return 0;
+  return Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
+}
+
+export async function fetchVideoDetails(
+  connectionId: string,
+  videoIds: string[],
+): Promise<VideoSnapshot[]> {
+  if (!videoIds.length) return [];
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  const out: VideoSnapshot[] = [];
+
+  for (let i = 0; i < videoIds.length; i += 50) {
+    const batch = videoIds.slice(i, i + 50);
+    const { data } = await youtube.videos.list({
+      part: ["snippet", "statistics", "contentDetails"],
+      id: batch,
+    });
+    for (const v of data.items ?? []) {
+      out.push({
+        youtubeId: v.id!,
+        title: v.snippet?.title ?? "Untitled",
+        description: v.snippet?.description ?? undefined,
+        thumbnailUrl:
+          v.snippet?.thumbnails?.maxres?.url ??
+          v.snippet?.thumbnails?.high?.url ??
+          v.snippet?.thumbnails?.medium?.url ??
+          undefined,
+        publishedAt: v.snippet?.publishedAt ? new Date(v.snippet.publishedAt) : undefined,
+        durationSeconds: parseDuration(v.contentDetails?.duration),
+        tags: v.snippet?.tags ?? [],
+        categoryId: v.snippet?.categoryId ?? undefined,
+        viewCount: Number(v.statistics?.viewCount ?? 0),
+        likeCount: Number(v.statistics?.likeCount ?? 0),
+        commentCount: Number(v.statistics?.commentCount ?? 0),
+      });
+    }
+  }
+  return out;
+}
+
+// ===========================================================================
+// ANALYTICS API
+// ===========================================================================
+
+const ymd = (d: Date) => d.toISOString().slice(0, 10);
+
+export interface AnalyticsRow {
+  date: string;
+  views?: number;
+  estimatedMinutesWatched?: number;
+  averageViewDuration?: number;
+  averageViewPercentage?: number;
+  subscribersGained?: number;
+  subscribersLost?: number;
+  likes?: number;
+  comments?: number;
+  impressions?: number;
+  impressionsCtr?: number;
+}
+
+export async function fetchChannelAnalytics(
+  connectionId: string,
+  channelYoutubeId: string,
+  start: Date,
+  end: Date,
+): Promise<AnalyticsRow[] | null> {
+  try {
+    const auth = await getAuthedClient(connectionId);
+    const analytics = google.youtubeAnalytics({ version: "v2", auth });
+    const { data } = await analytics.reports.query({
+      ids: `channel==${channelYoutubeId}`,
+      startDate: ymd(start),
+      endDate: ymd(end),
+      metrics: [
+        "views",
+        "estimatedMinutesWatched",
+        "averageViewDuration",
+        "averageViewPercentage",
+        "subscribersGained",
+        "subscribersLost",
+        "likes",
+        "comments",
+      ].join(","),
+      dimensions: "day",
+      sort: "day",
+    });
+
+    const headers = (data.columnHeaders ?? []).map((h) => h.name);
+    return (data.rows ?? []).map((row) => {
+      const rec: Record<string, number | string> = {};
+      headers.forEach((h, i) => {
+        if (h) rec[h] = row[i] as number | string;
+      });
+      return rec as unknown as AnalyticsRow;
+    });
+  } catch (err) {
+    logger.warn({ err }, "Channel analytics unavailable");
+    return null;
+  }
+}
+
+export async function fetchVideoAnalytics(
+  connectionId: string,
+  channelYoutubeId: string,
+  videoIds: string[],
+  start: Date,
+  end: Date,
+): Promise<AnalyticsRow[]> {
+  if (!videoIds.length) return [];
+  try {
+    const auth = await getAuthedClient(connectionId);
+    const analytics = google.youtubeAnalytics({ version: "v2", auth });
+    const { data } = await analytics.reports.query({
+      ids: `channel==${channelYoutubeId}`,
+      startDate: ymd(start),
+      endDate: ymd(end),
+      metrics: [
+        "views",
+        "estimatedMinutesWatched",
+        "averageViewDuration",
+        "averageViewPercentage",
+        "subscribersGained",
+        "subscribersLost",
+        "likes",
+        "comments",
+        "impressions",
+        "impressionsCtr",
+      ].join(","),
+      dimensions: "video,day",
+      filters: `video==${videoIds.join(",")}`,
+      maxResults: 200,
+    });
+
+    const headers = (data.columnHeaders ?? []).map((h) => h.name);
+    return (data.rows ?? []).map((row) => {
+      const rec: Record<string, number | string> = {};
+      headers.forEach((h, i) => {
+        if (h) rec[h] = row[i] as number | string;
+      });
+      return rec as unknown as AnalyticsRow;
+    });
+  } catch (err) {
+    logger.warn({ err }, "Video analytics unavailable");
+    return [];
+  }
+}
+
+// ===========================================================================
+// WRITE OPERATIONS (require user-approved optimization)
+// ===========================================================================
+
+export async function updateVideoMetadata(
+  connectionId: string,
+  videoYoutubeId: string,
+  patch: {
+    title?: string;
+    description?: string;
+    tags?: string[];
+    categoryId?: string;
+    defaultLanguage?: string;
+  },
+) {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+
+  // Update requires the full snippet, so fetch current values first.
+  const { data } = await youtube.videos.list({ part: ["snippet"], id: [videoYoutubeId] });
+  const current = data.items?.[0]?.snippet;
+  if (!current) throw new Error("Video not found on YouTube");
+
+  const snippet = {
+    title: patch.title ?? current.title ?? "",
+    description: patch.description ?? current.description ?? "",
+    tags: patch.tags ?? current.tags ?? [],
+    categoryId: patch.categoryId ?? current.categoryId ?? "22",
+    defaultLanguage: patch.defaultLanguage ?? current.defaultLanguage ?? undefined,
+  };
+
+  const res = await youtube.videos.update({
+    part: ["snippet"],
+    requestBody: { id: videoYoutubeId, snippet },
+  });
+  return res.data;
+}
+
+export async function updateChannelMetadata(
+  connectionId: string,
+  channelYoutubeId: string,
+  patch: { description?: string; keywords?: string[]; country?: string },
+) {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+
+  const { data } = await youtube.channels.list({
+    part: ["brandingSettings"],
+    id: [channelYoutubeId],
+  });
+  const branding = data.items?.[0]?.brandingSettings ?? {};
+
+  const res = await youtube.channels.update({
+    part: ["brandingSettings"],
+    requestBody: {
+      id: channelYoutubeId,
+      brandingSettings: {
+        channel: {
+          ...(branding.channel ?? {}),
+          description: patch.description ?? branding.channel?.description,
+          keywords: patch.keywords
+            ? patch.keywords.map((k) => (k.includes(" ") ? `"${k}"` : k)).join(" ")
+            : branding.channel?.keywords,
+          country: patch.country ?? branding.channel?.country,
+        },
+      },
+    },
+  });
+  return res.data;
+}
+
+export async function setVideoThumbnail(
+  connectionId: string,
+  videoYoutubeId: string,
+  image: Buffer,
+  mimeType: string,
+) {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  const { Readable } = await import("node:stream");
+  const res = await youtube.thumbnails.set({
+    videoId: videoYoutubeId,
+    media: { mimeType, body: Readable.from(image) },
+  });
+  return res.data;
+}
+
+/** Public Data API lookup (no user auth) for competitors. */
+export async function fetchPublicChannel(
+  input: { handle?: string; id?: string; username?: string },
+): Promise<ChannelSnapshot | null> {
+  if (!env.YOUTUBE_API_KEY) throw new Error("YOUTUBE_API_KEY is not configured");
+  const youtube = google.youtube({ version: "v3", auth: env.YOUTUBE_API_KEY as any });
+
+  const params: Record<string, unknown> = {
+    part: ["snippet", "statistics", "contentDetails", "brandingSettings"],
+    maxResults: 1,
+  };
+  if (input.id) params.id = [input.id];
+  else if (input.handle) params.forHandle = input.handle;
+  else if (input.username) params.forUsername = input.username;
+  else return null;
+
+  const { data } = await youtube.channels.list(params as any);
+  const c = data.items?.[0];
+  if (!c) return null;
+
+  return {
+    youtubeId: c.id!,
+    title: c.snippet?.title ?? "Untitled",
+    handle: c.snippet?.customUrl ?? undefined,
+    description: c.snippet?.description ?? undefined,
+    avatarUrl: c.snippet?.thumbnails?.high?.url ?? undefined,
+    subscriberCount: Number(c.statistics?.subscriberCount ?? 0),
+    viewCount: Number(c.statistics?.viewCount ?? 0),
+    videoCount: Number(c.statistics?.videoCount ?? 0),
+    keywords: (c.brandingSettings as any)?.channel?.keywords ?? undefined,
+    country: c.snippet?.country ?? undefined,
+    uploadsPlaylistId: c.contentDetails?.relatedPlaylists?.uploads ?? undefined,
+  };
+}
+
+export async function fetchPublicRecentVideos(
+  uploadsPlaylistId: string,
+  limit = 20,
+): Promise<Array<{ youtubeId: string; title: string; publishedAt?: string; thumbnailUrl?: string }>> {
+  if (!env.YOUTUBE_API_KEY) throw new Error("YOUTUBE_API_KEY is not configured");
+  const youtube = google.youtube({ version: "v3", auth: env.YOUTUBE_API_KEY as any });
+  const { data } = await youtube.playlistItems.list({
+    part: ["snippet"],
+    playlistId: uploadsPlaylistId,
+    maxResults: limit,
+  });
+  return (data.items ?? []).map((i) => ({
+    youtubeId: i.snippet?.resourceId?.videoId ?? "",
+    title: i.snippet?.title ?? "",
+    publishedAt: i.snippet?.publishedAt ?? undefined,
+    thumbnailUrl: i.snippet?.thumbnails?.high?.url ?? undefined,
+  }));
+}

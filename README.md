@@ -1,0 +1,262 @@
+# TubeIQ
+
+AI-powered YouTube growth & optimization SaaS. Deploy the whole app to **Vercel** and configure it entirely through **environment variables** — no Docker, no local database, no separate worker required.
+
+- **Frontend + API on Vercel** — React/Vite static frontend + Express API as a serverless function (`api/[...route].js`)
+- **Database** — hosted PostgreSQL (Vercel Marketplace → Neon/Prisma, Supabase, etc.)
+- **AI** — OpenAI official SDK; model ids come from env (`OPENAI_MODEL`, `OPENAI_IMAGE_MODEL`)
+- **YouTube** — Google OAuth 2.0, Data API v3, Analytics API
+- **Redis is optional** — without it, work runs inline and caching is disabled
+- **Email is optional** — without Resend, accounts activate immediately
+
+> The app never hardcodes a model id and never falls back to another AI provider. Run `npm run ai:verify` to get the exact ids available to your OpenAI account.
+
+---
+
+## 1. What you need (all configured as env vars)
+
+| Service | Required | Where to get it |
+|---|---|---|
+| PostgreSQL | ✅ | Vercel → Storage/Marketplace → Neon (or Supabase). Copy its connection string. |
+| OpenAI API key + model ids | ✅ | <https://platform.openai.com> |
+| Google OAuth client | ✅ | Google Cloud Console (enable YouTube Data API v3 + YouTube Analytics API) |
+| Resend | optional | Enables email verification / password reset. Without it, signups auto-activate. |
+| Redis (Upstash) | optional | Adds a real background worker for large channels. |
+
+The only **required** environment variables are:
+
+```
+DATABASE_URL
+OPENAI_API_KEY
+OPENAI_MODEL
+OPENAI_IMAGE_MODEL
+GOOGLE_CLIENT_ID
+GOOGLE_CLIENT_SECRET
+SESSION_SECRET
+JWT_SECRET
+ENCRYPTION_KEY
+```
+
+Everything else is optional (URLs auto-derive from Vercel, Redis/email/competitor key are extra).
+
+---
+
+## 2. Deploy to Vercel
+
+### 2.1 Push the repo
+
+Push this repository to GitHub/GitLab.
+
+### 2.2 Import into Vercel
+
+- **New Project** → import the repo.
+- Framework preset: **Other** (a `vercel.json` is included).
+- Build command / output are already set by `vercel.json`:
+  - Build: `npm run vercel-build` (builds API + applies DB migrations + seeds plans + builds frontend)
+  - Output: `frontend/dist`
+- Vercel installs with `npm install` (workspaces are supported).
+
+### 2.3 Add a database
+
+In Vercel, open **Storage → Create Database → Neon** (or add Supabase/Neon from the Marketplace). Vercel injects `DATABASE_URL` automatically, or paste it manually.
+
+For serverless Postgres, use the pooled connection string where available, e.g.:
+
+```
+postgresql://user:pass@host/db?sslmode=require&pgbouncer=true&connection_limit=1
+```
+
+If your provider gives you a separate unpooled URL, also set `DIRECT_URL` — it is used only for migrations. Otherwise migrations use `DATABASE_URL`.
+
+> Migrations run automatically during the Vercel build (`prisma migrate deploy`) and default plans are seeded. You do not run anything by hand.
+
+### 2.4 Add environment variables
+
+Vercel → Project → **Settings → Environment Variables** (apply to Production + Preview). See `.env.example` for the annotated list.
+
+Generate the three secrets:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"   # SESSION_SECRET
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"   # JWT_SECRET
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"   # ENCRYPTION_KEY
+```
+
+Set the OpenAI model ids after verifying them (next step).
+
+### 2.5 Verify your OpenAI model ids
+
+Locally (one time), with your key in `backend/.env` or the shell:
+
+```bash
+OPENAI_API_KEY=sk-... npm --workspace backend run ai:verify
+```
+
+Copy the exact text-model id into `OPENAI_MODEL` and an image-model id (e.g. `gpt-image-1`) into `OPENAI_IMAGE_MODEL` in Vercel. The script also confirms JSON-schema structured outputs work.
+
+### 2.6 Google OAuth redirect
+
+In **Google Cloud Console → Credentials → your OAuth client**, add the authorized redirect URI:
+
+```
+https://YOUR-VERCEL-DOMAIN/api/youtube/oauth/callback
+```
+
+Leave `GOOGLE_REDIRECT_URI` blank in Vercel — it is derived automatically from the deployment URL. (If you use a custom domain, set `APP_URL`, `FRONTEND_URL`, and `BACKEND_URL` to that domain and set `GOOGLE_REDIRECT_URI` explicitly.)
+
+While the OAuth consent screen is in "Testing", add your Google account as a test user.
+
+### 2.7 Redeploy
+
+Save env vars and redeploy. On build, TubeIQ:
+1. builds the API (`prisma generate` + TypeScript),
+2. applies migrations and seeds the FREE/PRO/BUSINESS plans,
+3. builds the frontend.
+
+Open your Vercel URL → **Sign up** → connect YouTube.
+
+### 2.8 Make yourself admin
+
+Set `ADMIN_EMAIL` to the email you will register with. That account becomes `ADMIN` on signup.
+
+---
+
+## 3. How it runs on Vercel (what's automatic)
+
+| Concern | Behavior |
+|---|---|
+| API | `api/[...route].js` exports the Express app; all `/api/*` requests hit it. |
+| URLs | `APP_URL`, `BACKEND_URL`, `GOOGLE_REDIRECT_URI` derive from `VERCEL_URL`/`VERCEL_PROJECT_PRODUCTION_URL`. |
+| Database | Migrations + plan seed run in the build. |
+| Redis | If `REDIS_URL` is unset, queueing is skipped. Channel sync and thumbnail generation run inline within the request. |
+| Email | If `RESEND_API_KEY` is unset, accounts auto-activate (no verification step). Set Resend to enable codes. |
+| Cookies | HTTP-only, SameSite=Lax, Secure; same-origin API so no CORS setup needed. |
+| Thumbnails | Stored in the DB and streamed via `/api/thumbnails/:id/image` (avoids large JSON payloads). |
+
+### Serverless limits to know
+
+- **Function duration:** `vercel.json` sets `maxDuration: 60`. AI/image/analysis requests that exceed your plan's limit will be cut off. On Hobby, long image generations may need the Pro plan (or Fluid Compute).
+- **Channel sync:** for very large channels, a 60s window may not be enough. Add `REDIS_URL` and run the worker service (below) for heavy libraries.
+- **Connections:** use a pooled Postgres URL and `connection_limit=1` for serverless.
+
+### Optional: background worker (only if you add Redis)
+
+If you set `REDIS_URL`, deploy the worker as a separate long-running Node service (Render/Railway/Fly):
+
+```
+Build: npm install && npm --workspace backend run build
+Start: npm --workspace backend run worker:prod
+Env:   same as the Vercel project (especially DATABASE_URL, OPENAI_*, REDIS_URL)
+```
+
+Without this, everything still works inline.
+
+---
+
+## 4. Local development (optional)
+
+You don't need local Postgres — set `DATABASE_URL` to your hosted database.
+
+```bash
+npm install
+cp .env.example backend/.env         # add DATABASE_URL + OpenAI + Google + secrets
+npm run dev                          # API :4000 + web :5173 (Vite proxies /api)
+```
+
+The Vite dev server proxies `/api` to `http://localhost:4000`, and the frontend calls same-origin `/api`, exactly like production.
+
+Apply schema locally if needed (the Vercel build does this automatically):
+
+```bash
+npm run db:deploy
+npm run db:seed
+```
+
+---
+
+## 5. Environment variables reference
+
+See `.env.example` for the annotated, copy-paste list. Summary:
+
+| Variable | Required | Notes |
+|---|---|---|
+| `DATABASE_URL` | ✅ | Hosted Postgres connection string |
+| `DIRECT_URL` | optional | Unpooled URL for migrations only |
+| `OPENAI_API_KEY` | ✅ | Server-side only |
+| `OPENAI_MODEL` | ✅ | Verified text model id |
+| `OPENAI_IMAGE_MODEL` | ✅ | Verified image model id |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | ✅ | OAuth client |
+| `GOOGLE_REDIRECT_URI` | auto | Derived from deployment URL |
+| `SESSION_SECRET` / `JWT_SECRET` / `ENCRYPTION_KEY` | ✅ | Secrets (see generation commands) |
+| `RESEND_API_KEY` / `EMAIL_FROM` | optional | Enables email verification |
+| `YOUTUBE_API_KEY` | optional | Public competitor lookups |
+| `REDIS_URL` | optional | Enables background worker |
+| `APP_URL` / `FRONTEND_URL` / `BACKEND_URL` | auto | Derived from Vercel |
+| `ADMIN_EMAIL` | optional | Auto-promote admin |
+| `NODE_ENV` | auto | Vercel sets production |
+
+---
+
+## 6. API overview
+
+| Module | Endpoints |
+|---|---|
+| Auth | `POST /api/auth/register`, `/verify-email`, `/login`, `/logout`, `/forgot-password`, `/reset-password`, `GET /me`, sessions |
+| YouTube OAuth | `GET /api/youtube/oauth/start`, `/oauth/callback`, `/connections` |
+| Channels | `GET /api/channels`, `/:id`, `POST /:id/sync`, `GET /:id/health`, `POST /:id/analyze` |
+| Videos | `GET /api/videos`, `/:id`, `POST /:id/analyze`, `POST /:id/apply` |
+| AI | `/api/ai/titles`, `/description`, `/keywords`, `/thumbnail-concept`, `/thumbnail-analysis`, `/content-ideas`, `/content-calendar`, `/channel-report`, `/performance-changes` |
+| Thumbnails | `POST /api/thumbnails/generate`, `GET /:id`, `GET /:id/image`, `POST /:id/apply` |
+| Optimization | `GET /api/optimization`, `POST /:id/apply`, `POST /:id/dismiss`, `GET /history`, `POST /history/:id/rollback` |
+| Analytics | `GET /api/analytics/channel/:id?range=7|28|90|365` |
+| Competitors | `GET/POST /api/competitors`, `POST /:id/analyze`, `DELETE /:id` |
+| Content | `GET /api/content/ideas`, `PATCH /ideas/:id`, `GET /calendars` |
+| Billing | `GET /api/billing/plans`, `/subscription`, `POST /change-plan` |
+| Admin | `/api/admin/stats`, `/users`, `/plans`, `/ai-usage`, `/jobs`, `/audit`, `/tickets` |
+
+All AI calls are server-side, schema-validated, rate-limited, credit-checked, and usage/cost-tracked.
+
+---
+
+## 7. Security
+
+- OAuth tokens encrypted with AES-256-GCM (`ENCRYPTION_KEY`).
+- Sessions: only SHA-256 hashes stored; HTTP-only, Secure, SameSite=Lax cookies.
+- CSRF hardening via `SameSite` + required `x-requested-with` header on writes.
+- Passwords hashed with bcrypt (cost 12).
+- Strict per-user data scoping and audit logs.
+- Every YouTube write requires explicit approval and is recorded for rollback.
+
+---
+
+## 8. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Build fails with `DATABASE_URL is not set` | Add `DATABASE_URL` to Vercel env (all environments). |
+| Build fails applying migrations | Check the DB is reachable; if pooled, set `DIRECT_URL` to the unpooled URL. |
+| `OPENAI_MODEL is not configured` | Run `npm run ai:verify`, set the exact id. |
+| AI requests time out | Increase plan/`maxDuration`; long image generation needs Pro/Fluid Compute. |
+| `redirect_uri_mismatch` | Add `https://YOUR-DOMAIN/api/youtube/oauth/callback` to Google Console. |
+| Redirect loops / cookies not set | Use your production/custom domain consistently; set `APP_URL`/`FRONTEND_URL` if using a custom domain. |
+| Sync stops early on a huge channel | Add `REDIS_URL` + the worker service. |
+
+---
+
+## 9. Scripts
+
+```bash
+npm run dev            # local API + web
+npm run build          # backend + frontend build
+npm run vercel-build   # what Vercel runs (build + migrate + seed + frontend)
+npm run db:deploy      # apply migrations
+npm run db:seed        # seed plans
+npm run ai:verify      # list + validate OpenAI model ids
+npm --workspace backend test
+```
+
+---
+
+## 10. License
+
+Proprietary — © TubeIQ. All rights reserved.

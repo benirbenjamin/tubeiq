@@ -1,0 +1,228 @@
+import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import { Sparkles, Copy, Check, Send } from "lucide-react";
+import { api, apiErrorMessage } from "@/lib/api";
+import { useChannels } from "@/hooks/useChannels";
+import { Button } from "@/components/ui/button";
+import { Card, CardTitle, CardDescription } from "@/components/ui/card";
+import { Select, Textarea, Input } from "@/components/ui/input";
+import { Badge, EmptyState, Spinner } from "@/components/ui/misc";
+
+interface VideoOption { id: string; title: string }
+
+type Tab = "titles" | "description" | "keywords";
+
+export default function VideoSeo() {
+  const { channels, activeId, loading } = useChannels();
+  const [videos, setVideos] = useState<VideoOption[]>([]);
+  const [videoId, setVideoId] = useState("");
+  const [tab, setTab] = useState<Tab>("titles");
+  const [busy, setBusy] = useState(false);
+
+  const [titles, setTitles] = useState<Array<{ title: string; rationale: string; keywords: string[] }>>([]);
+  const [description, setDescription] = useState("");
+  const [hashtags, setHashtags] = useState<string[]>([]);
+  const [keywords, setKeywords] = useState<Array<{ keyword: string; intent: string; relevance: number }>>([]);
+  const [tags, setTags] = useState<string[]>([]);
+  const [editableTitle, setEditableTitle] = useState("");
+  const [editableDesc, setEditableDesc] = useState("");
+  const [editableTags, setEditableTags] = useState("");
+  const [copied, setCopied] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activeId) return;
+    (async () => {
+      try {
+        const { data } = await api.get("/videos", { params: { channelId: activeId, pageSize: 100, sort: "publishedAt" } });
+        setVideos(data.videos.map((v: VideoOption) => ({ id: v.id, title: v.title })));
+        if (data.videos[0]) setVideoId(data.videos[0].id);
+      } catch (err) {
+        toast.error(apiErrorMessage(err));
+      }
+    })();
+  }, [activeId]);
+
+  async function generate() {
+    if (!videoId) return;
+    setBusy(true);
+    try {
+      if (tab === "titles") {
+        const { data } = await api.post("/ai/titles", { videoId });
+        setTitles(data.titles);
+        setEditableTitle(data.titles[0]?.title ?? "");
+      } else if (tab === "description") {
+        const { data } = await api.post("/ai/description", { videoId });
+        setDescription(data.description);
+        setEditableDesc(data.description);
+        setHashtags(data.hashtags);
+      } else {
+        const { data } = await api.post("/ai/keywords", { videoId });
+        setKeywords(data.keywords);
+        setTags(data.tags);
+        setEditableTags(data.tags.join(", "));
+      }
+      toast.success("Generated with OpenAI");
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function apply(payload: { title?: string; description?: string; tags?: string[] }) {
+    if (!videoId) return;
+    setBusy(true);
+    try {
+      await api.post(`/videos/${videoId}/apply`, { ...payload, approved: true });
+      toast.success("Applied to YouTube");
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function copy(text: string) {
+    void navigator.clipboard.writeText(text);
+    setCopied(text);
+    setTimeout(() => setCopied(null), 1500);
+  }
+
+  if (loading) return <Spinner />;
+  if (!channels.length) return <EmptyState title="No channel connected" description="Connect a channel to optimize video SEO." />;
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-2xl font-bold text-white">Video SEO</h1>
+        <p className="mt-1 text-sm text-muted-foreground">Generate and apply AI-optimized titles, descriptions and keywords.</p>
+      </div>
+
+      <Card>
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex-1 min-w-[240px]">
+            <label className="mb-1 block text-xs text-muted-foreground">Video</label>
+            <Select value={videoId} onChange={(e) => setVideoId(e.target.value)}>
+              {videos.map((v) => <option key={v.id} value={v.id}>{v.title}</option>)}
+            </Select>
+          </div>
+          <div className="flex gap-1 rounded-lg border border-border p-1">
+            {(["titles", "description", "keywords"] as Tab[]).map((t) => (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize ${tab === t ? "bg-primary text-white" : "text-muted-foreground hover:text-white"}`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+          <Button variant="gradient" loading={busy} onClick={generate} disabled={!videoId}>
+            <Sparkles size={16} /> Generate
+          </Button>
+        </div>
+      </Card>
+
+      {tab === "titles" && (
+        <Card>
+          <CardTitle>Improved titles</CardTitle>
+          <CardDescription>Choose one, edit if needed, then apply directly to YouTube.</CardDescription>
+          {titles.length === 0 ? (
+            <p className="mt-4 text-sm text-muted-foreground">Generate to see 5 improved title options.</p>
+          ) : (
+            <div className="mt-4 space-y-2">
+              {titles.map((t, i) => (
+                <div key={i} className="flex items-start gap-3 rounded-lg border border-border bg-background/40 p-3">
+                  <Badge variant="default" className="mt-0.5">{i + 1}</Badge>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-white">{t.title}</p>
+                    <p className="mt-1 text-xs text-muted-foreground">{t.rationale}</p>
+                    <div className="mt-1 flex flex-wrap gap-1">{t.keywords.map((k) => <Badge key={k} variant="outline">{k}</Badge>)}</div>
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => { setEditableTitle(t.title); }}>
+                    Use
+                  </Button>
+                </div>
+              ))}
+              <div className="mt-4 space-y-2">
+                <label className="text-xs text-muted-foreground">Edit & apply</label>
+                <Input value={editableTitle} onChange={(e) => setEditableTitle(e.target.value)} />
+                <div className="flex gap-2">
+                  <Button size="sm" variant="gradient" loading={busy} onClick={() => apply({ title: editableTitle })}>
+                    <Send size={14} /> Apply to YouTube
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => copy(editableTitle)}>
+                    {copied === editableTitle ? <Check size={14} /> : <Copy size={14} />} Copy
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {tab === "description" && (
+        <Card>
+          <CardTitle>Optimized description</CardTitle>
+          <CardDescription>Review, edit, and apply. Includes keywords, CTA and hashtags.</CardDescription>
+          {!description ? (
+            <p className="mt-4 text-sm text-muted-foreground">Generate to create a description.</p>
+          ) : (
+            <div className="mt-4 space-y-3">
+              <Textarea className="min-h-[240px]" value={editableDesc} onChange={(e) => setEditableDesc(e.target.value)} />
+              <div className="flex flex-wrap gap-1">{hashtags.map((h) => <Badge key={h} variant="purple">{h}</Badge>)}</div>
+              <div className="flex gap-2">
+                <Button size="sm" variant="gradient" loading={busy} onClick={() => apply({ description: editableDesc })}>
+                  <Send size={14} /> Apply to YouTube
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => copy(editableDesc)}>
+                  {copied === editableDesc ? <Check size={14} /> : <Copy size={14} />} Copy
+                </Button>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {tab === "keywords" && (
+        <Card>
+          <CardTitle>Keywords & tags</CardTitle>
+          <CardDescription>Search intent and relevance per keyword.</CardDescription>
+          {keywords.length === 0 ? (
+            <p className="mt-4 text-sm text-muted-foreground">Generate to see keyword suggestions.</p>
+          ) : (
+            <div className="mt-4 space-y-3">
+              <div className="grid gap-2 sm:grid-cols-2">
+                {keywords.map((k) => (
+                  <div key={k.keyword} className="flex items-center justify-between rounded-lg border border-border bg-background/40 px-3 py-2 text-sm">
+                    <span className="text-white">{k.keyword}</span>
+                    <div className="flex items-center gap-2">
+                      <Badge variant="outline">{k.intent}</Badge>
+                      <span className="text-xs text-muted-foreground">{Math.round(k.relevance * 100)}%</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-2">
+                <label className="text-xs text-muted-foreground">Tags (comma separated, max 15)</label>
+                <Input value={editableTags} onChange={(e) => setEditableTags(e.target.value)} />
+              </div>
+              <div className="flex gap-2">
+                <Button
+                  size="sm" variant="gradient" loading={busy}
+                  onClick={() => apply({ tags: editableTags.split(",").map((t) => t.trim()).filter(Boolean).slice(0, 15) })}
+                >
+                  <Send size={14} /> Apply tags
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => copy(editableTags)}>
+                  {copied === editableTags ? <Check size={14} /> : <Copy size={14} />} Copy
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">Suggested tags: {tags.join(", ")}</p>
+            </div>
+          )}
+        </Card>
+      )}
+    </div>
+  );
+}

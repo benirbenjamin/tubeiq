@@ -1,0 +1,30 @@
+{
+  "name": "tubeiq",
+  "private": true,
+  "version": "1.0.0",
+  "description": "TubeIQ — OpenAI-powered YouTube growth & optimization SaaS",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,magenta \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "npm --workspace backend run dev",
+    "dev:web": "npm --workspace frontend run dev",
+    "build": "npm --workspace backend run build && npm --workspace frontend run build",
+    "start": "npm --workspace backend run start",
+    "db:generate": "npm --workspace backend run db:generate",
+    "db:migrate": "npm --workspace backend run db:migrate",
+    "db:deploy": "npm --workspace backend run db:deploy",
+    "db:seed": "npm --workspace backend run db:seed",
+    "ai:verify": "npm --workspace backend run ai:verify",
+    "vercel-build": "npm --workspace backend run build && node backend/scripts/migrate-deploy.mjs && npm --workspace frontend run build",
+    "test": "npm --workspace backend run test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

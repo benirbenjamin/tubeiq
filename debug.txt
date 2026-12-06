@@ -1,0 +1,18 @@
+express
+helmet
+cors
+cookieParser
+pinoHttp
+logger
+rateLimit
+auth-mw
+env corsOrigins=["http://localhost:5173","http://localhost:5173"]
+app-created
+helmet-used
+cors-used
+json-used
+cookie-used
+pino-used
+limiter-used
+session-used
+DONE

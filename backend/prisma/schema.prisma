@@ -1,0 +1,519 @@
+// TubeIQ database schema (PostgreSQL + Prisma)
+// Strict per-user data isolation is enforced via userId foreign keys on all
+// owned resources and checked in the API layer.
+
+generator client {
+  provider      = "prisma-client-js"
+  // "native" for local machines; rhel targets for Vercel's Linux runtime.
+  binaryTargets = ["native", "rhel-openssl-3.0.x", "rhel-openssl-1.1.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ===========================================================================
+// USERS & AUTH
+// ===========================================================================
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum PlanTier {
+  FREE
+  PRO
+  BUSINESS
+}
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  fullName      String
+  role          Role      @default(USER)
+  emailVerified Boolean   @default(false)
+  phone         String?
+  phoneVerified Boolean   @default(false)
+  country       String?
+  status        String    @default("active") // active | suspended
+  onboardingDone Boolean  @default(false)
+  lastLoginAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  profile       UserProfile?
+  sessions      Session[]
+  devices       RememberedDevice[]
+  emailCodes    EmailVerification[]
+  passwordResets PasswordReset[]
+  connections   YouTubeConnection[]
+  channels      YouTubeChannel[]
+  subscription  Subscription?
+  aiUsage       AIUsage[]
+  recommendations AIRecommendation[]
+  optimizationHistory OptimizationHistory[]
+  competitorChannels CompetitorChannel[]
+  contentIdeas  ContentIdea[]
+  contentCalendars ContentCalendar[]
+  notifications Notification[]
+  supportTickets SupportTicket[]
+  auditLogs     AuditLog[]
+
+  @@index([email])
+}
+
+model UserProfile {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  avatarUrl String?
+  timezone  String   @default("UTC")
+  bio       String?
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model EmailVerification {
+  id        String   @id @default(cuid())
+  userId    String
+  codeHash  String
+  purpose   String   @default("signup") // signup | reset
+  expiresAt DateTime
+  consumed  Boolean  @default(false)
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model PasswordReset {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Session {
+  id            String   @id @default(cuid())
+  userId        String
+  tokenHash     String   @unique
+  ipAddress     String?
+  userAgent     String?
+  remembered    Boolean  @default(false)
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  lastSeenAt    DateTime @default(now())
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model RememberedDevice {
+  id         String   @id @default(cuid())
+  userId     String
+  deviceHash String
+  label      String?
+  lastUsedAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceHash])
+  @@index([userId])
+}
+
+// ===========================================================================
+// YOUTUBE
+// ===========================================================================
+
+model YouTubeConnection {
+  id            String   @id @default(cuid())
+  userId        String
+  googleSub     String
+  email         String?
+  accessToken   String   // AES-256-GCM encrypted
+  refreshToken  String   // AES-256-GCM encrypted
+  scope         String?
+  tokenExpiry   DateTime?
+  revoked       Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channels      YouTubeChannel[]
+
+  @@unique([userId, googleSub])
+  @@index([userId])
+}
+
+model YouTubeChannel {
+  id              String   @id @default(cuid())
+  userId          String
+  connectionId    String
+  youtubeId       String   @unique
+  title           String
+  handle          String?
+  description     String?
+  avatarUrl       String?
+  bannerUrl       String?
+  subscriberCount BigInt   @default(0)
+  viewCount       BigInt   @default(0)
+  videoCount      Int      @default(0)
+  keywords        String?
+  country         String?
+  lastSyncedAt    DateTime?
+  syncStatus      String   @default("idle") // idle | syncing | error
+  syncProgress    Int      @default(0)
+  syncError       String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connection      YouTubeConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  videos          YouTubeVideo[]
+  channelAnalytics ChannelAnalytics[]
+  aiAnalyses      AIAnalysis[]
+  recommendations AIRecommendation[]
+  competitorLinks CompetitorChannel[]
+  contentIdeas    ContentIdea[]
+  contentCalendars ContentCalendar[]
+
+  @@index([userId])
+}
+
+model YouTubeVideo {
+  id              String   @id @default(cuid())
+  channelId       String
+  youtubeId       String   @unique
+  title           String
+  description     String?
+  thumbnailUrl    String?
+  publishedAt     DateTime?
+  durationSeconds Int      @default(0)
+  tags            String[] @default([])
+  categoryId      String?
+  viewCount       BigInt   @default(0)
+  likeCount       BigInt   @default(0)
+  commentCount    BigInt   @default(0)
+  optimizationStatus String @default("unanalyzed") // unanalyzed | analyzed | optimized
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  channel         YouTubeChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  analytics       VideoAnalytics[]
+  aiAnalyses      AIAnalysis[]
+  recommendations AIRecommendation[]
+  optimizationHistory OptimizationHistory[]
+
+  @@index([channelId])
+  @@index([publishedAt])
+}
+
+model VideoAnalytics {
+  id                String   @id @default(cuid())
+  videoId           String
+  date              DateTime
+  views             Int      @default(0)
+  likes             Int      @default(0)
+  comments          Int      @default(0)
+  impressions       Int?
+  impressionsCtr    Float?
+  watchTimeMinutes  Float?
+  averageViewDuration Float?
+  averageViewPercentage Float?
+  subscribersGained Int?
+  subscribersLost   Int?
+  video             YouTubeVideo @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@unique([videoId, date])
+  @@index([videoId])
+}
+
+model ChannelAnalytics {
+  id                String   @id @default(cuid())
+  channelId         String
+  date              DateTime
+  views             Int      @default(0)
+  subscribersGained Int?
+  subscribersLost   Int?
+  watchTimeMinutes  Float?
+  averageViewPercentage Float?
+  impressions       Int?
+  impressionsCtr    Float?
+  trafficSources    Json?
+  geography         Json?
+  channel           YouTubeChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@unique([channelId, date])
+  @@index([channelId])
+}
+
+// ===========================================================================
+// AI
+// ===========================================================================
+
+model AIAnalysis {
+  id          String   @id @default(cuid())
+  userId      String
+  channelId   String?
+  videoId     String?
+  kind        String   // channel | video | thumbnail | competitor | performance | report
+  model       String
+  promptVersion String @default("v1")
+  output      Json
+  inputTokens Int      @default(0)
+  outputTokens Int     @default(0)
+  costUsd     Float    @default(0)
+  latencyMs   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  channel     YouTubeChannel? @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  video       YouTubeVideo?   @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([channelId])
+  @@index([videoId])
+}
+
+model AIRecommendation {
+  id          String   @id @default(cuid())
+  userId      String
+  channelId   String?
+  videoId     String?
+  type        String   // title | description | thumbnail | keywords | channel_description | playlist | metadata
+  priority    String   @default("medium") // low | medium | high | critical
+  status      String   @default("pending") // pending | applied | dismissed | failed
+  currentValue String?
+  suggestedValue String?
+  reason      String
+  expectedBenefit String?
+  payload     Json?
+  sourceAnalysisId String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel     YouTubeChannel? @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  video       YouTubeVideo?   @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  optimizations OptimizationHistory[]
+
+  @@index([userId, status])
+  @@index([videoId])
+}
+
+model ThumbnailGeneration {
+  id          String   @id @default(cuid())
+  userId      String
+  channelId   String?
+  videoId     String?
+  prompt      String
+  concept     Json?
+  imageUrl    String?
+  model       String
+  status      String   @default("pending") // pending | completed | failed
+  error       String?
+  createdByAI Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@index([videoId])
+}
+
+model OptimizationHistory {
+  id             String   @id @default(cuid())
+  userId         String
+  videoId        String?
+  recommendationId String?
+  operation      String   // update_title | update_description | update_thumbnail | update_keywords | update_channel_description
+  beforeValue    Json?
+  afterValue     Json?
+  status         String   @default("pending") // pending | success | failed | rolled_back
+  youtubeResponse Json?
+  error          String?
+  rolledBackAt   DateTime?
+  createdAt      DateTime @default(now())
+
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  video          YouTubeVideo? @relation(fields: [videoId], references: [id], onDelete: SetNull)
+  recommendation AIRecommendation? @relation(fields: [recommendationId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([videoId])
+}
+
+model CompetitorChannel {
+  id          String   @id @default(cuid())
+  userId      String
+  channelId   String?
+  youtubeId   String
+  title       String
+  avatarUrl   String?
+  subscriberCount BigInt @default(0)
+  viewCount   BigInt   @default(0)
+  videoCount  Int      @default(0)
+  lastSyncedAt DateTime?
+  analysis    Json?
+  createdAt   DateTime @default(now())
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel     YouTubeChannel? @relation(fields: [channelId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, youtubeId])
+  @@index([userId])
+}
+
+model ContentIdea {
+  id          String   @id @default(cuid())
+  userId      String
+  channelId   String?
+  title       String
+  description String?
+  thumbnailConcept String?
+  audience    String?
+  format      String?
+  rationale   String?
+  score       Float?
+  status      String   @default("idea") // idea | planned | used | dismissed
+  createdAt   DateTime @default(now())
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel     YouTubeChannel? @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model ContentCalendar {
+  id          String   @id @default(cuid())
+  userId      String
+  channelId   String?
+  month       String
+  entries     Json
+  createdAt   DateTime @default(now())
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel     YouTubeChannel? @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ===========================================================================
+// BILLING & USAGE
+// ===========================================================================
+
+model SubscriptionPlan {
+  id            String   @id @default(cuid())
+  tier          PlanTier @unique
+  name          String
+  priceMonthly  Float    @default(0)
+  priceYearly   Float    @default(0)
+  aiCredits     Int      @default(25)
+  maxChannels   Int      @default(1)
+  maxVideosAnalyzed Int  @default(20)
+  thumbnailGeneration Boolean @default(false)
+  competitorAnalysis Boolean @default(false)
+  features      Json?
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model Subscription {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  planId         String?
+  tier           PlanTier @default(FREE)
+  status         String   @default("active") // active | past_due | canceled
+  aiCreditsUsed  Int      @default(0)
+  aiCreditsReset DateTime @default(now())
+  currentPeriodEnd DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model AIUsage {
+  id          String   @id @default(cuid())
+  userId      String
+  feature     String
+  model       String
+  inputTokens Int      @default(0)
+  outputTokens Int     @default(0)
+  costUsd     Float    @default(0)
+  credits     Int      @default(1)
+  success     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([createdAt])
+}
+
+// ===========================================================================
+// MISC
+// ===========================================================================
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read])
+}
+
+model SupportTicket {
+  id        String   @id @default(cuid())
+  userId    String
+  subject   String
+  message   String
+  status    String   @default("open") // open | pending | closed
+  priority  String   @default("normal")
+  adminReply String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([status])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  metadata  Json?
+  ipAddress String?
+  createdAt DateTime @default(now())
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([createdAt])
+}
+
+model SystemSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+model Announcement {
+  id        String   @id @default(cuid())
+  title     String
+  body      String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+}

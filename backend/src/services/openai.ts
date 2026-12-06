@@ -1,0 +1,698 @@
+import OpenAI from "openai";
+import { zodResponseFormat } from "openai/helpers/zod";
+import { z } from "zod";
+import { env } from "../config/env.js";
+import { prisma } from "../lib/prisma.js";
+import { logger } from "../lib/logger.js";
+import { cache } from "../lib/redis.js";
+import { HttpError } from "../middleware/error.js";
+import { assertCredits, consumeCredits } from "./credits.js";
+
+// ===========================================================================
+// CLIENT & CONFIG
+// ===========================================================================
+
+const client = env.OPENAI_API_KEY
+  ? new OpenAI({ apiKey: env.OPENAI_API_KEY, timeout: 90_000, maxRetries: 0 })
+  : null;
+
+// Estimated price per 1M tokens (USD). Adjust to match your contracted rates.
+const INPUT_PRICE_PER_M = Number(process.env.OPENAI_INPUT_PRICE_PER_M ?? 2.5);
+const OUTPUT_PRICE_PER_M = Number(process.env.OPENAI_OUTPUT_PRICE_PER_M ?? 10);
+
+function model(): string {
+  if (!env.OPENAI_MODEL) {
+    throw new HttpError(500, "OPENAI_MODEL is not configured. Run `npm run ai:verify`.");
+  }
+  return env.OPENAI_MODEL;
+}
+
+function imageModel(): string {
+  if (!env.OPENAI_IMAGE_MODEL) {
+    throw new HttpError(500, "OPENAI_IMAGE_MODEL is not configured.");
+  }
+  return env.OPENAI_IMAGE_MODEL;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ===========================================================================
+// GENERIC STRUCTURED RUNNER
+// ===========================================================================
+
+interface RunOptions<S extends z.ZodTypeAny> {
+  feature: string;
+  userId: string;
+  schema: S;
+  schemaName: string;
+  system: string;
+  prompt: string;
+  temperature?: number;
+  maxTokens?: number;
+  cacheKey?: string;
+  cacheTtl?: number;
+  credits?: number;
+}
+
+async function runStructured<S extends z.ZodTypeAny>(opts: RunOptions<S>): Promise<z.infer<S>> {
+  if (!client) throw new HttpError(500, "OpenAI API key is not configured");
+  const activeModel = model();
+
+  if (opts.cacheKey) {
+    const cached = await cache.get<z.infer<S>>(`ai:${opts.cacheKey}`);
+    if (cached) return cached;
+  }
+
+  await assertCredits(opts.userId, opts.credits ?? 1);
+
+  const started = Date.now();
+  let lastErr: unknown;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const completion = await client.chat.completions.create({
+        model: activeModel,
+        temperature: opts.temperature ?? 0.7,
+        max_tokens: opts.maxTokens ?? 2000,
+        messages: [
+          { role: "system", content: opts.system },
+          { role: "user", content: opts.prompt },
+        ],
+        response_format: zodResponseFormat(opts.schema, opts.schemaName),
+      });
+
+      const content = completion.choices[0]?.message?.content;
+      if (!content) throw new Error("Empty AI response");
+
+      const parsed = opts.schema.parse(JSON.parse(content));
+      const usage = completion.usage;
+      const inputTokens = usage?.prompt_tokens ?? 0;
+      const outputTokens = usage?.completion_tokens ?? 0;
+      const costUsd =
+        (inputTokens / 1_000_000) * INPUT_PRICE_PER_M +
+        (outputTokens / 1_000_000) * OUTPUT_PRICE_PER_M;
+      const latencyMs = Date.now() - started;
+
+      await Promise.all([
+        prisma.aIUsage.create({
+          data: {
+            userId: opts.userId,
+            feature: opts.feature,
+            model: activeModel,
+            inputTokens,
+            outputTokens,
+            costUsd,
+            credits: opts.credits ?? 1,
+            success: true,
+          },
+        }),
+        consumeCredits(opts.userId, opts.credits ?? 1),
+      ]);
+
+      if (opts.cacheKey) await cache.set(`ai:${opts.cacheKey}`, parsed, opts.cacheTtl ?? 3600);
+
+      logger.info(
+        { feature: opts.feature, model: activeModel, inputTokens, outputTokens, latencyMs, costUsd },
+        "AI call completed",
+      );
+      return parsed;
+    } catch (err) {
+      lastErr = err;
+      const status = (err as { status?: number }).status;
+      const retryable = !status || status === 429 || status >= 500;
+      if (!retryable || attempt === 3) break;
+      await sleep(500 * 2 ** (attempt - 1));
+    }
+  }
+
+  await prisma.aIUsage
+    .create({
+      data: {
+        userId: opts.userId,
+        feature: opts.feature,
+        model: activeModel,
+        success: false,
+        credits: 0,
+      },
+    })
+    .catch(() => {});
+
+  logger.error({ err: lastErr, feature: opts.feature }, "AI call failed");
+  throw new HttpError(502, "The AI service could not complete this request. Please try again.");
+}
+
+const SYSTEM_BASE =
+  "You are TubeIQ, an expert YouTube growth strategist and SEO specialist. " +
+  "You analyze real channel data and give concrete, ethical, accurate advice. " +
+  "Never invent metrics that were not provided. Never suggest misleading clickbait. " +
+  "Return only data matching the requested JSON schema.";
+
+// ===========================================================================
+// SCHEMAS
+// ===========================================================================
+
+const recSchema = z.object({
+  type: z.enum(["title", "description", "thumbnail", "keywords", "channel_description", "playlist", "metadata"]),
+  priority: z.enum(["low", "medium", "high", "critical"]),
+  currentValue: z.string().nullable(),
+  suggestedValue: z.string().nullable(),
+  reason: z.string(),
+  expectedBenefit: z.string().nullable(),
+});
+type Recommendation = z.infer<typeof recSchema>;
+
+const notesSchema = z.object({
+  seo: z.string(),
+  videoSeo: z.string(),
+  thumbnails: z.string(),
+  titles: z.string(),
+  consistency: z.string(),
+  engagement: z.string(),
+  retention: z.string(),
+  performance: z.string(),
+  strategy: z.string(),
+});
+
+const channelAnalysisSchema = z.object({
+  summary: z.string(),
+  niche: z.string(),
+  strengths: z.array(z.string()),
+  weaknesses: z.array(z.string()),
+  criticalProblems: z.array(z.string()),
+  opportunities: z.array(z.string()),
+  categoryNotes: notesSchema,
+  priorityRecommendations: z.array(recSchema),
+});
+
+const videoAnalysisSchema = z.object({
+  titleAssessment: z.string(),
+  descriptionAssessment: z.string(),
+  thumbnailAssessment: z.string(),
+  seoAssessment: z.string(),
+  strengths: z.array(z.string()),
+  weaknesses: z.array(z.string()),
+  recommendations: z.array(recSchema),
+});
+
+const thumbnailAnalysisSchema = z.object({
+  score: z.number(),
+  composition: z.string(),
+  textReadability: z.string(),
+  colorContrast: z.string(),
+  emotionalAppeal: z.string(),
+  suggestions: z.array(z.string()),
+  recommendedChanges: z.array(z.string()),
+});
+
+const titlesSchema = z.object({
+  titles: z.array(
+    z.object({
+      title: z.string(),
+      rationale: z.string(),
+      keywords: z.array(z.string()),
+    }),
+  ),
+});
+
+const descriptionSchema = z.object({
+  description: z.string(),
+  hashtags: z.array(z.string()),
+  keywords: z.array(z.string()),
+});
+
+const keywordsSchema = z.object({
+  keywords: z.array(
+    z.object({
+      keyword: z.string(),
+      intent: z.enum(["search", "browse", "suggested", "broad"]),
+      relevance: z.number(),
+    }),
+  ),
+  tags: z.array(z.string()),
+});
+
+const thumbnailConceptSchema = z.object({
+  concept: z.string(),
+  headlineText: z.string(),
+  visualDescription: z.string(),
+  colorPalette: z.array(z.string()),
+  imagePrompt: z.string(),
+});
+
+const ideasSchema = z.object({
+  ideas: z.array(
+    z.object({
+      title: z.string(),
+      description: z.string(),
+      thumbnailConcept: z.string(),
+      audience: z.string(),
+      format: z.string(),
+      rationale: z.string(),
+      score: z.number(),
+    }),
+  ),
+});
+
+const calendarSchema = z.object({
+  entries: z.array(
+    z.object({
+      date: z.string(),
+      title: z.string(),
+      format: z.string(),
+      rationale: z.string(),
+    }),
+  ),
+});
+
+const competitorSchema = z.object({
+  summary: z.string(),
+  observations: z.array(z.string()),
+  contentGaps: z.array(z.string()),
+  opportunities: z.array(z.string()),
+  recommendedAngles: z.array(z.string()),
+});
+
+const optimizationPlanSchema = z.object({
+  recommendations: z.array(recSchema),
+});
+
+const performanceSchema = z.object({
+  summary: z.string(),
+  improvements: z.array(z.string()),
+  declines: z.array(z.string()),
+  possibleCauses: z.array(z.string()),
+  caveats: z.array(z.string()),
+});
+
+const reportSchema = z.object({
+  summary: z.string(),
+  highlights: z.array(z.string()),
+  concerns: z.array(z.string()),
+  nextSteps: z.array(z.string()),
+});
+
+// ===========================================================================
+// CONTEXT SERIALIZATION (keep prompts small & relevant)
+// ===========================================================================
+
+export interface ChannelContext {
+  title: string;
+  nicheHint?: string;
+  subscriberCount: number;
+  videoCount: number;
+  totalViews: number;
+  description?: string;
+  keywords?: string;
+  recentVideos: Array<{
+    title: string;
+    views: number;
+    likes: number;
+    comments: number;
+    publishedAt?: string;
+    tags?: string[];
+    durationSeconds?: number;
+  }>;
+  analyticsSummary?: Record<string, number | null>;
+}
+
+function compactChannel(ctx: ChannelContext) {
+  return JSON.stringify({
+    title: ctx.title,
+    nicheHint: ctx.nicheHint,
+    subscribers: ctx.subscriberCount,
+    videos: ctx.videoCount,
+    totalViews: ctx.totalViews,
+    description: ctx.description?.slice(0, 800),
+    keywords: ctx.keywords?.slice(0, 400),
+    analyticsSummary: ctx.analyticsSummary,
+    recentVideos: ctx.recentVideos.slice(0, 30).map((v) => ({
+      title: v.title,
+      views: v.views,
+      likes: v.likes,
+      comments: v.comments,
+      publishedAt: v.publishedAt,
+      tags: v.tags?.slice(0, 8),
+      durationSeconds: v.durationSeconds,
+    })),
+  });
+}
+
+// ===========================================================================
+// PUBLIC AI FUNCTIONS
+// ===========================================================================
+
+export const ai = {
+  async analyzeChannel(userId: string, ctx: ChannelContext, cacheKey?: string) {
+    return runStructured({
+      feature: "analyzeChannel",
+      userId,
+      schema: channelAnalysisSchema,
+      schemaName: "channel_analysis",
+      system: SYSTEM_BASE,
+      prompt:
+        "Analyze this YouTube channel. Provide qualitative insights; a separate deterministic engine " +
+        "computes numeric scores, so focus categoryNotes on WHY each area is strong or weak.\n\n" +
+        compactChannel(ctx),
+      temperature: 0.5,
+      maxTokens: 2500,
+      cacheKey,
+      credits: 2,
+    });
+  },
+
+  async analyzeVideo(
+    userId: string,
+    video: {
+      title: string;
+      description?: string | null;
+      tags: string[];
+      views: number;
+      likes: number;
+      comments: number;
+      durationSeconds: number;
+      publishedAt?: Date | null;
+    },
+    channelCtx?: { title: string; nicheHint?: string },
+  ) {
+    return runStructured({
+      feature: "analyzeVideo",
+      userId,
+      schema: videoAnalysisSchema,
+      schemaName: "video_analysis",
+      system: SYSTEM_BASE,
+      prompt:
+        `Analyze this video for SEO and growth. Return concrete recommendations.\n` +
+        `Channel: ${channelCtx?.title ?? "unknown"} (${channelCtx?.nicheHint ?? "unknown niche"})\n` +
+        JSON.stringify({
+          title: video.title,
+          description: video.description?.slice(0, 1200),
+          tags: video.tags.slice(0, 20),
+          views: video.views,
+          likes: video.likes,
+          comments: video.comments,
+          durationSeconds: video.durationSeconds,
+          publishedAt: video.publishedAt?.toISOString(),
+        }),
+      temperature: 0.5,
+      maxTokens: 2200,
+      credits: 1,
+    });
+  },
+
+  async analyzeThumbnail(
+    userId: string,
+    input: { imageUrl?: string; title?: string; description?: string },
+  ) {
+    return runStructured({
+      feature: "analyzeThumbnail",
+      userId,
+      schema: thumbnailAnalysisSchema,
+      schemaName: "thumbnail_analysis",
+      system: SYSTEM_BASE,
+      prompt:
+        "Evaluate this video thumbnail's design. Base judgments on the provided visual description " +
+        "and metadata (we cannot transmit arbitrary images here).\n" +
+        JSON.stringify(input),
+      temperature: 0.4,
+      maxTokens: 1200,
+      credits: 1,
+    });
+  },
+
+  async generateVideoTitles(
+    userId: string,
+    input: { title: string; description?: string | null; tags: string[]; niche?: string },
+  ) {
+    return runStructured({
+      feature: "generateVideoTitles",
+      userId,
+      schema: titlesSchema,
+      schemaName: "video_titles",
+      system: SYSTEM_BASE,
+      prompt:
+        "Generate exactly 5 improved titles. Optimize for topic relevance, clarity, search intent, " +
+        "audience interest, keyword placement and accuracy. Avoid misleading clickbait. " +
+        "Each title must be <= 100 characters.\n" +
+        JSON.stringify(input),
+      temperature: 0.8,
+      maxTokens: 1200,
+      credits: 1,
+    });
+  },
+
+  async generateVideoDescription(
+    userId: string,
+    input: { title: string; currentDescription?: string | null; keywords?: string[]; timestamps?: string },
+  ) {
+    return runStructured({
+      feature: "generateVideoDescription",
+      userId,
+      schema: descriptionSchema,
+      schemaName: "video_description",
+      system: SYSTEM_BASE,
+      prompt:
+        "Write a professional YouTube description: strong opening paragraph, clear topic explanation, " +
+        "natural keyword usage, call to action, relevant hashtags, and timestamps if provided. " +
+        "Return the full description text, hashtags and keywords.\n" +
+        JSON.stringify(input),
+      temperature: 0.7,
+      maxTokens: 1600,
+      credits: 1,
+    });
+  },
+
+  async generateVideoKeywords(
+    userId: string,
+    input: { title: string; description?: string | null; niche?: string },
+  ) {
+    return runStructured({
+      feature: "generateVideoKeywords",
+      userId,
+      schema: keywordsSchema,
+      schemaName: "video_keywords",
+      system: SYSTEM_BASE,
+      prompt:
+        "Suggest search keywords and tags for this video. Provide intent per keyword and a relevance " +
+        "score 0-1. Tags must be <= 30 characters and there should be at most 15 tags.\n" +
+        JSON.stringify(input),
+      temperature: 0.6,
+      maxTokens: 1200,
+      credits: 1,
+    });
+  },
+
+  async generateThumbnailConcept(
+    userId: string,
+    input: { title: string; description?: string | null; niche?: string; style?: string },
+  ) {
+    return runStructured({
+      feature: "generateThumbnailConcept",
+      userId,
+      schema: thumbnailConceptSchema,
+      schemaName: "thumbnail_concept",
+      system: SYSTEM_BASE,
+      prompt:
+        "Design a high-CTR YouTube thumbnail concept. Return descriptive visual details, short on-image " +
+        "headline text (<= 6 words), a color palette, and a detailed image-generation prompt (16:9).\n" +
+        JSON.stringify(input),
+      temperature: 0.8,
+      maxTokens: 1200,
+      credits: 1,
+    });
+  },
+
+  async generateContentIdeas(
+    userId: string,
+    ctx: ChannelContext,
+    count = 10,
+  ) {
+    return runStructured({
+      feature: "generateContentIdeas",
+      userId,
+      schema: ideasSchema,
+      schemaName: "content_ideas",
+      system: SYSTEM_BASE,
+      prompt:
+        `Generate ${count} new video ideas based on this channel's niche, past topics, high-performing ` +
+        "videos, audience interests and content gaps. Include titles, descriptions, thumbnail concepts, " +
+        "target audience, format, rationale and a relevance score 0-100.\n\n" +
+        compactChannel(ctx),
+      temperature: 0.9,
+      maxTokens: 2800,
+      credits: 2,
+    });
+  },
+
+  async generateContentCalendar(
+    userId: string,
+    ctx: ChannelContext,
+    month: string,
+  ) {
+    return runStructured({
+      feature: "generateContentCalendar",
+      userId,
+      schema: calendarSchema,
+      schemaName: "content_calendar",
+      system: SYSTEM_BASE,
+      prompt:
+        `Create a 30-day content calendar for ${month}. Provide dated entries with title, format and ` +
+        "rationale. Spread uploads realistically.\n\n" +
+        compactChannel(ctx),
+      temperature: 0.8,
+      maxTokens: 3000,
+      credits: 2,
+    });
+  },
+
+  async analyzeCompetitor(
+    userId: string,
+    input: {
+      competitorTitle: string;
+      competitorStats: Record<string, number>;
+      recentVideos: Array<{ title: string; publishedAt?: string }>;
+      yourNiche?: string;
+    },
+  ) {
+    return runStructured({
+      feature: "analyzeCompetitor",
+      userId,
+      schema: competitorSchema,
+      schemaName: "competitor_analysis",
+      system: SYSTEM_BASE,
+      prompt:
+        "Compare this competitor (public data only) against the user's niche. Identify content gaps, " +
+        "opportunities and angles worth pursuing. Do NOT claim access to private analytics.\n" +
+        JSON.stringify(input),
+      temperature: 0.6,
+      maxTokens: 1800,
+      credits: 2,
+    });
+  },
+
+  async generateOptimizationPlan(
+    userId: string,
+    input: {
+      channel: { title: string; description?: string | null; keywords?: string | null };
+      videos: Array<{ title: string; views: number; likes: number; comments: number; ctr?: number | null }>;
+      focus?: string;
+    },
+  ) {
+    return runStructured({
+      feature: "generateOptimizationPlan",
+      userId,
+      schema: optimizationPlanSchema,
+      schemaName: "optimization_plan",
+      system: SYSTEM_BASE,
+      prompt:
+        "Produce a prioritized optimization plan. Each recommendation must include currentValue, " +
+        "suggestedValue, reason, expectedBenefit (as an estimate, not a guarantee) and priority.\n" +
+        JSON.stringify(input),
+      temperature: 0.5,
+      maxTokens: 2600,
+      credits: 2,
+    });
+  },
+
+  async analyzePerformanceChanges(
+    userId: string,
+    input: {
+      periodA: Record<string, number>;
+      periodB: Record<string, number>;
+      labelA: string;
+      labelB: string;
+      optimizations?: Array<{ date: string; operation: string; videoTitle?: string }>;
+    },
+  ) {
+    return runStructured({
+      feature: "analyzePerformanceChanges",
+      userId,
+      schema: performanceSchema,
+      schemaName: "performance_changes",
+      system: SYSTEM_BASE,
+      prompt:
+        "Explain what changed between two periods. Clearly distinguish correlation from causation, " +
+        "and note when data is insufficient. List improvements, declines, possible causes and caveats.\n" +
+        JSON.stringify(input),
+      temperature: 0.4,
+      maxTokens: 1800,
+      credits: 1,
+    });
+  },
+
+  async generateChannelReport(userId: string, ctx: ChannelContext) {
+    return runStructured({
+      feature: "generateChannelReport",
+      userId,
+      schema: reportSchema,
+      schemaName: "channel_report",
+      system: SYSTEM_BASE,
+      prompt:
+        "Write a concise channel performance report with highlights, concerns and concrete next steps.\n\n" +
+        compactChannel(ctx),
+      temperature: 0.5,
+      maxTokens: 1800,
+      cacheKey: `report:${ctx.title}:${ctx.subscriberCount}:${ctx.videoCount}`,
+      credits: 1,
+    });
+  },
+};
+
+// ===========================================================================
+// IMAGE GENERATION
+// ===========================================================================
+
+export interface GeneratedImage {
+  base64: string;
+  mimeType: string;
+  revisedPrompt?: string;
+}
+
+export async function generateThumbnailImage(
+  userId: string,
+  prompt: string,
+): Promise<GeneratedImage> {
+  if (!client) throw new HttpError(500, "OpenAI API key is not configured");
+  await assertCredits(userId, 4);
+
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await client.images.generate({
+        model: imageModel(),
+        prompt:
+          "Create a bold, high-CTR YouTube thumbnail in 16:9 composition. " +
+          "No watermarks. Readable focal subject. " +
+          prompt,
+        size: "1536x1024",
+        n: 1,
+      });
+      const item = res.data?.[0];
+      if (!item?.b64_json) throw new Error("Image response had no data");
+
+      await prisma.aIUsage.create({
+        data: {
+          userId,
+          feature: "generateThumbnailImage",
+          model: imageModel(),
+          credits: 4,
+          success: true,
+        },
+      });
+      await consumeCredits(userId, 4);
+
+      return {
+        base64: item.b64_json,
+        mimeType: "image/png",
+        revisedPrompt: item.revised_prompt,
+      };
+    } catch (err) {
+      lastErr = err;
+      const status = (err as { status?: number }).status;
+      if (status && status !== 429 && status < 500) break;
+      if (attempt < 3) await sleep(800 * attempt);
+    }
+  }
+
+  logger.error({ err: lastErr }, "Thumbnail image generation failed");
+  throw new HttpError(502, "Thumbnail image generation failed. Please try again.");
+}
