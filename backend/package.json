@@ -54,6 +54,6 @@
     "seed": "tsx prisma/seed.ts"
   },
   "engines": {
-    "node": "20.x"
+    "node": "26.x"
   }
 }
