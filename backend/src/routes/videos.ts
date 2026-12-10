@@ -4,7 +4,7 @@ import { prisma } from "../lib/prisma.js";
 import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth, requireVerified } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
-import { ai } from "../services/openai.js";
+import { ai, activeTextModelName } from "../services/openai.js";
 import { updateVideoMetadata } from "../services/youtube.js";
 import { enqueue } from "../workers/queues.js";
 
@@ -139,7 +139,7 @@ router.post(
         channelId: video.channelId,
         videoId: video.id,
         kind: "video",
-        model: process.env.OPENAI_MODEL ?? "unconfigured",
+        model: activeTextModelName(),
         output: analysis as any,
       },
     });

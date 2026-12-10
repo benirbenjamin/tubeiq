@@ -8,7 +8,7 @@ import { logger } from "../lib/logger.js";
 import { prisma } from "../lib/prisma.js";
 import { QUEUE_NAMES, scheduleRepeatableJobs } from "./queues.js";
 import { syncChannel, buildChannelContext } from "../services/sync.js";
-import { ai, generateThumbnailImage } from "../services/openai.js";
+import { ai, generateThumbnailImage, activeTextModelName } from "../services/openai.js";
 import { computeChannelHealth } from "../services/scoring.js";
 
 const connection = { url: env.REDIS_URL, maxRetriesPerRequest: null as null };
@@ -100,7 +100,7 @@ const aiWorker = new Worker(
           userId,
           channelId,
           kind: "channel",
-          model: env.OPENAI_MODEL ?? "unconfigured",
+          model: activeTextModelName(),
           output: { analysis, health } as any,
         },
       });
@@ -136,7 +136,7 @@ const aiWorker = new Worker(
           channelId: video.channelId,
           videoId,
           kind: "video",
-          model: env.OPENAI_MODEL ?? "unconfigured",
+          model: activeTextModelName(),
           output: analysis as any,
         },
       });

@@ -8,7 +8,12 @@ const app = createApp();
 const server = app.listen(env.PORT, () => {
   logger.info(`🚀 TubeIQ API listening on ${env.BACKEND_URL} (port ${env.PORT})`);
   logger.info(`   Allowed frontend origins: ${env.FRONTEND_URL}`);
-  if (!env.OPENAI_MODEL) logger.warn("⚠️  OPENAI_MODEL is not set — AI features will fail. Run `npm run ai:verify`.");
+  if (!env.DEEPSEEK_API_KEY && !env.OPENAI_API_KEY) {
+    logger.warn("⚠️  No AI text provider configured — set DEEPSEEK_API_KEY. Analysis will fail.");
+  }
+  if (!env.OPENAI_API_KEY) {
+    logger.warn("⚠️  OPENAI_API_KEY is not set — thumbnail image generation is disabled.");
+  }
 });
 
 async function shutdown(signal: string) {

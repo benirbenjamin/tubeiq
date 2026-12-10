@@ -15,6 +15,12 @@ const schema = z.object({
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().optional(),
   OPENAI_IMAGE_MODEL: z.string().optional(),
+  OPENAI_IMAGE_BASE_URL: z.string().optional(),
+
+  DEEPSEEK_API_KEY: z.string().optional(),
+  DEEPSEEK_BASE_URL: z.string().optional(),
+  DEEPSEEK_MODEL: z.string().optional(),
+  AI_TEXT_PROVIDER: z.enum(["deepseek", "openai"]).optional(),
 
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),

@@ -4,12 +4,12 @@ AI-powered YouTube growth & optimization SaaS. Deploy the whole app to **Vercel*
 
 - **Frontend + API on Vercel** — React/Vite static frontend + Express API as a serverless function (`api/[...route].js`)
 - **Database** — hosted PostgreSQL (Vercel Marketplace → Neon/Prisma, Supabase, etc.)
-- **AI** — OpenAI official SDK; model ids come from env (`OPENAI_MODEL`, `OPENAI_IMAGE_MODEL`)
+- **AI** — DeepSeek for all analysis (via the OpenAI-compatible SDK) + OpenAI for image generation; ids from env (`DEEPSEEK_MODEL`, `OPENAI_IMAGE_MODEL`)
 - **YouTube** — Google OAuth 2.0, Data API v3, Analytics API
 - **Redis is optional** — without it, work runs inline and caching is disabled
 - **Email is optional** — without Resend, accounts activate immediately
 
-> The app never hardcodes a model id and never falls back to another AI provider. Run `npm run ai:verify` to get the exact ids available to your OpenAI account.
+> The analysis model is provided by **DeepSeek** and the image model by **OpenAI**. Both are configured only through env vars (`DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `OPENAI_API_KEY`, `OPENAI_IMAGE_MODEL`). Run `npm run ai:verify` to validate them.
 
 ---
 
@@ -18,7 +18,8 @@ AI-powered YouTube growth & optimization SaaS. Deploy the whole app to **Vercel*
 | Service | Required | Where to get it |
 |---|---|---|
 | PostgreSQL | ✅ | Vercel → Storage/Marketplace → Neon (or Supabase). Copy its connection string. |
-| OpenAI API key + model ids | ✅ | <https://platform.openai.com> |
+| DeepSeek API key (analysis) | ✅ | <https://platform.deepseek.com> |
+| OpenAI API key (image generation) | ✅ | <https://platform.openai.com> |
 | Google OAuth client | ✅ | Google Cloud Console (enable YouTube Data API v3 + YouTube Analytics API) |
 | Resend | optional | Enables email verification / password reset. Without it, signups auto-activate. |
 | Redis (Upstash) | optional | Adds a real background worker for large channels. |
@@ -27,8 +28,9 @@ The only **required** environment variables are:
 
 ```
 DATABASE_URL
+DEEPSEEK_API_KEY
+DEEPSEEK_MODEL
 OPENAI_API_KEY
-OPENAI_MODEL
 OPENAI_IMAGE_MODEL
 GOOGLE_CLIENT_ID
 GOOGLE_CLIENT_SECRET
@@ -84,15 +86,15 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"   # ENC
 
 Set the OpenAI model ids after verifying them (next step).
 
-### 2.5 Verify your OpenAI model ids
+### 2.5 Verify your AI configuration
 
-Locally (one time), with your key in `backend/.env` or the shell:
+Locally (one time), with `DEEPSEEK_API_KEY` and `OPENAI_API_KEY` in `backend/.env` or the shell:
 
 ```bash
-OPENAI_API_KEY=sk-... npm --workspace backend run ai:verify
+npm --workspace backend run ai:verify
 ```
 
-Copy the exact text-model id into `OPENAI_MODEL` and an image-model id (e.g. `gpt-image-1`) into `OPENAI_IMAGE_MODEL` in Vercel. The script also confirms JSON-schema structured outputs work.
+This lists available models, tests a DeepSeek JSON call (`deepseek-chat` by default), and checks your OpenAI image model (`gpt-image-1` by default). Put the ids in `DEEPSEEK_MODEL` and `OPENAI_IMAGE_MODEL` in Vercel.
 
 ### 2.6 Google OAuth redirect
 
@@ -182,9 +184,12 @@ See `.env.example` for the annotated, copy-paste list. Summary:
 |---|---|---|
 | `DATABASE_URL` | ✅ | Hosted Postgres connection string |
 | `DIRECT_URL` | optional | Unpooled URL for migrations only |
-| `OPENAI_API_KEY` | ✅ | Server-side only |
-| `OPENAI_MODEL` | ✅ | Verified text model id |
-| `OPENAI_IMAGE_MODEL` | ✅ | Verified image model id |
+| `OPENAI_API_KEY` | ✅ | Image generation only |
+| `OPENAI_IMAGE_MODEL` | ✅ | Image model id (e.g. `gpt-image-1`) |
+| `DEEPSEEK_API_KEY` | ✅ | Text/analysis provider |
+| `DEEPSEEK_MODEL` | ✅ | e.g. `deepseek-chat` |
+| `DEEPSEEK_BASE_URL` | auto | Defaults to `https://api.deepseek.com` |
+| `AI_TEXT_PROVIDER` | auto | `deepseek` (default) or `openai` |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | ✅ | OAuth client |
 | `GOOGLE_REDIRECT_URI` | auto | Derived from deployment URL |
 | `SESSION_SECRET` / `JWT_SECRET` / `ENCRYPTION_KEY` | ✅ | Secrets (see generation commands) |
@@ -233,9 +238,11 @@ All AI calls are server-side, schema-validated, rate-limited, credit-checked, an
 
 | Symptom | Fix |
 |---|---|
+| `tsc: command not found` during build | Vercel omitted devDependencies. `vercel.json` forces `npm install --include=dev`; redeploy. |
+| Vercel shows a "Docker" build | Set the project's **Framework Preset = Other** and **Root Directory = repo root**. This repo has no Dockerfile. |
 | Build fails with `DATABASE_URL is not set` | Add `DATABASE_URL` to Vercel env (all environments). |
 | Build fails applying migrations | Check the DB is reachable; if pooled, set `DIRECT_URL` to the unpooled URL. |
-| `OPENAI_MODEL is not configured` | Run `npm run ai:verify`, set the exact id. |
+| `OPENAI_MODEL` is not configured | Only when `AI_TEXT_PROVIDER=openai`; set it or use DeepSeek. |
 | AI requests time out | Increase plan/`maxDuration`; long image generation needs Pro/Fluid Compute. |
 | `redirect_uri_mismatch` | Add `https://YOUR-DOMAIN/api/youtube/oauth/callback` to Google Console. |
 | Redirect loops / cookies not set | Use your production/custom domain consistently; set `APP_URL`/`FRONTEND_URL` if using a custom domain. |

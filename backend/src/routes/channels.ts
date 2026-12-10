@@ -5,7 +5,7 @@ import { requireAuth, requireVerified } from "../middleware/auth.js";
 import { enqueue } from "../workers/queues.js";
 import { syncChannel } from "../services/sync.js";
 import { computeChannelHealth } from "../services/scoring.js";
-import { ai } from "../services/openai.js";
+import { ai, activeTextModelName } from "../services/openai.js";
 import { buildChannelContext } from "../services/sync.js";
 import { logger } from "../lib/logger.js";
 
@@ -206,7 +206,7 @@ router.post(
         userId: req.user!.id,
         channelId: channel.id,
         kind: "channel",
-        model: process.env.OPENAI_MODEL ?? "unconfigured",
+        model: activeTextModelName(),
         output: { analysis, health } as any,
       },
     });

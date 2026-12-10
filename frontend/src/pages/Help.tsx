@@ -11,7 +11,7 @@ import { formatDate } from "@/lib/utils";
 const faqs = [
   { q: "How does TubeIQ connect to YouTube?", a: "Through official Google OAuth 2.0. You grant read access to your channel, videos and Analytics, plus edit access for metadata and thumbnails. TubeIQ never sees your Google password." },
   { q: "Are changes applied automatically?", a: "No. Every optimization requires your explicit approval in the Optimization Center before any YouTube API write is executed." },
-  { q: "Which AI model is used?", a: "The application uses a configurable OpenAI model set via OPENAI_MODEL. Your administrator verifies the exact model id against the OpenAI account." },
+  { q: "Which AI models are used?", a: "Analysis runs on DeepSeek (text) and image generation on OpenAI. Both are configured via environment variables (DEEPSEEK_MODEL, OPENAI_IMAGE_MODEL)." },
   { q: "Why is some analytics missing?", a: "YouTube Analytics only exposes data when the required scopes are granted and enough time has passed. TubeIQ never invents missing metrics." },
   { q: "Can I roll back an optimization?", a: "Yes for titles, descriptions and tags. Each change stores the previous values in Optimization History." },
 ];

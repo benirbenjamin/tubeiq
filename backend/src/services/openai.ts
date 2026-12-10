@@ -12,19 +12,54 @@ import { assertCredits, consumeCredits } from "./credits.js";
 // CLIENT & CONFIG
 // ===========================================================================
 
-const client = env.OPENAI_API_KEY
-  ? new OpenAI({ apiKey: env.OPENAI_API_KEY, timeout: 90_000, maxRetries: 0 })
+const INPUT_PRICE_PER_M = Number(process.env.AI_INPUT_PRICE_PER_M ?? 0.27);
+const OUTPUT_PRICE_PER_M = Number(process.env.AI_OUTPUT_PRICE_PER_M ?? 1.1);
+
+// --- Text / analysis provider ---------------------------------------------
+// DeepSeek by default when a DEEPSEEK_API_KEY is present. DeepSeek exposes an
+// OpenAI-compatible API, so we reuse the official SDK with a custom base URL.
+// Set AI_TEXT_PROVIDER=openai to use OpenAI for text instead.
+const textProvider: "deepseek" | "openai" =
+  env.AI_TEXT_PROVIDER === "openai" || !env.DEEPSEEK_API_KEY ? "openai" : "deepseek";
+
+const textClient = (() => {
+  if (textProvider === "deepseek") {
+    return env.DEEPSEEK_API_KEY
+      ? new OpenAI({
+          apiKey: env.DEEPSEEK_API_KEY,
+          baseURL: env.DEEPSEEK_BASE_URL || "https://api.deepseek.com",
+          timeout: 120_000,
+          maxRetries: 0,
+        })
+      : null;
+  }
+  return env.OPENAI_API_KEY
+    ? new OpenAI({ apiKey: env.OPENAI_API_KEY, timeout: 90_000, maxRetries: 0 })
+    : null;
+})();
+
+// --- Image generation provider (OpenAI) -----------------------------------
+const imageClient = env.OPENAI_API_KEY
+  ? new OpenAI({
+      apiKey: env.OPENAI_API_KEY,
+      baseURL: env.OPENAI_IMAGE_BASE_URL || undefined,
+      timeout: 120_000,
+      maxRetries: 0,
+    })
   : null;
 
-// Estimated price per 1M tokens (USD). Adjust to match your contracted rates.
-const INPUT_PRICE_PER_M = Number(process.env.OPENAI_INPUT_PRICE_PER_M ?? 2.5);
-const OUTPUT_PRICE_PER_M = Number(process.env.OPENAI_OUTPUT_PRICE_PER_M ?? 10);
-
-function model(): string {
+function textModel(): string {
+  if (textProvider === "deepseek") return env.DEEPSEEK_MODEL || "deepseek-chat";
   if (!env.OPENAI_MODEL) {
     throw new HttpError(500, "OPENAI_MODEL is not configured. Run `npm run ai:verify`.");
   }
   return env.OPENAI_MODEL;
+}
+
+/** Model name used for persisted analysis records / admin display. */
+export function activeTextModelName(): string {
+  if (textProvider === "deepseek") return env.DEEPSEEK_MODEL || "deepseek-chat";
+  return env.OPENAI_MODEL || "unconfigured";
 }
 
 function imageModel(): string {
@@ -32,6 +67,16 @@ function imageModel(): string {
     throw new HttpError(500, "OPENAI_IMAGE_MODEL is not configured.");
   }
   return env.OPENAI_IMAGE_MODEL;
+}
+
+function extractJson(text: string): string {
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  if (fenced) return fenced[1];
+  const first = trimmed.indexOf("{");
+  const last = trimmed.lastIndexOf("}");
+  if (first >= 0 && last > first) return trimmed.slice(first, last + 1);
+  return trimmed;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -55,8 +100,15 @@ interface RunOptions<S extends z.ZodTypeAny> {
 }
 
 async function runStructured<S extends z.ZodTypeAny>(opts: RunOptions<S>): Promise<z.infer<S>> {
-  if (!client) throw new HttpError(500, "OpenAI API key is not configured");
-  const activeModel = model();
+  if (!textClient) {
+    throw new HttpError(
+      500,
+      textProvider === "deepseek"
+        ? "DEEPSEEK_API_KEY is not configured"
+        : "OPENAI_API_KEY is not configured",
+    );
+  }
+  const activeModel = textModel();
 
   if (opts.cacheKey) {
     const cached = await cache.get<z.infer<S>>(`ai:${opts.cacheKey}`);
@@ -66,62 +118,89 @@ async function runStructured<S extends z.ZodTypeAny>(opts: RunOptions<S>): Promi
   await assertCredits(opts.userId, opts.credits ?? 1);
 
   const started = Date.now();
+  const jsonSchema = zodResponseFormat(opts.schema, opts.schemaName).json_schema.schema;
+  const systemWithSchema =
+    `${opts.system}\n\nReturn ONLY a single JSON object that validates against this JSON Schema ` +
+    `(no markdown fences, no commentary):\n${JSON.stringify(jsonSchema)}`;
+
+  // DeepSeek supports json_object (not json_schema). OpenAI: try json_schema
+  // first, then fall back to json_object for models/accounts without it.
+  const formats: Array<Record<string, unknown>> =
+    textProvider === "openai"
+      ? [zodResponseFormat(opts.schema, opts.schemaName) as unknown as Record<string, unknown>, { type: "json_object" }]
+      : [{ type: "json_object" }];
+
   let lastErr: unknown;
 
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const completion = await client.chat.completions.create({
-        model: activeModel,
-        temperature: opts.temperature ?? 0.7,
-        max_tokens: opts.maxTokens ?? 2000,
-        messages: [
-          { role: "system", content: opts.system },
-          { role: "user", content: opts.prompt },
-        ],
-        response_format: zodResponseFormat(opts.schema, opts.schemaName),
-      });
+  outer: for (const responseFormat of formats) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const completion = await textClient.chat.completions.create({
+          model: activeModel,
+          temperature: opts.temperature ?? 0.7,
+          max_tokens: opts.maxTokens ?? 2000,
+          messages: [
+            { role: "system", content: systemWithSchema },
+            { role: "user", content: opts.prompt },
+          ],
+          response_format: responseFormat as never,
+        });
 
-      const content = completion.choices[0]?.message?.content;
-      if (!content) throw new Error("Empty AI response");
+        const content = completion.choices[0]?.message?.content;
+        if (!content) throw new Error("Empty AI response");
 
-      const parsed = opts.schema.parse(JSON.parse(content));
-      const usage = completion.usage;
-      const inputTokens = usage?.prompt_tokens ?? 0;
-      const outputTokens = usage?.completion_tokens ?? 0;
-      const costUsd =
-        (inputTokens / 1_000_000) * INPUT_PRICE_PER_M +
-        (outputTokens / 1_000_000) * OUTPUT_PRICE_PER_M;
-      const latencyMs = Date.now() - started;
+        const parsed = opts.schema.parse(JSON.parse(extractJson(content)));
+        const usage = completion.usage;
+        const inputTokens = usage?.prompt_tokens ?? 0;
+        const outputTokens = usage?.completion_tokens ?? 0;
+        const costUsd =
+          (inputTokens / 1_000_000) * INPUT_PRICE_PER_M +
+          (outputTokens / 1_000_000) * OUTPUT_PRICE_PER_M;
+        const latencyMs = Date.now() - started;
 
-      await Promise.all([
-        prisma.aIUsage.create({
-          data: {
-            userId: opts.userId,
-            feature: opts.feature,
-            model: activeModel,
-            inputTokens,
-            outputTokens,
-            costUsd,
-            credits: opts.credits ?? 1,
-            success: true,
-          },
-        }),
-        consumeCredits(opts.userId, opts.credits ?? 1),
-      ]);
+        await Promise.all([
+          prisma.aIUsage.create({
+            data: {
+              userId: opts.userId,
+              feature: opts.feature,
+              model: activeModel,
+              inputTokens,
+              outputTokens,
+              costUsd,
+              credits: opts.credits ?? 1,
+              success: true,
+            },
+          }),
+          consumeCredits(opts.userId, opts.credits ?? 1),
+        ]);
 
-      if (opts.cacheKey) await cache.set(`ai:${opts.cacheKey}`, parsed, opts.cacheTtl ?? 3600);
+        if (opts.cacheKey) await cache.set(`ai:${opts.cacheKey}`, parsed, opts.cacheTtl ?? 3600);
 
-      logger.info(
-        { feature: opts.feature, model: activeModel, inputTokens, outputTokens, latencyMs, costUsd },
-        "AI call completed",
-      );
-      return parsed;
-    } catch (err) {
-      lastErr = err;
-      const status = (err as { status?: number }).status;
-      const retryable = !status || status === 429 || status >= 500;
-      if (!retryable || attempt === 3) break;
-      await sleep(500 * 2 ** (attempt - 1));
+        logger.info(
+          { feature: opts.feature, provider: textProvider, model: activeModel, inputTokens, outputTokens, latencyMs, costUsd },
+          "AI call completed",
+        );
+        return parsed;
+      } catch (err) {
+        lastErr = err;
+        const status = (err as { status?: number }).status;
+        const message = err instanceof Error ? err.message : "";
+
+        // Model/account does not support json_schema → try json_object instead.
+        if (
+          textProvider === "openai" &&
+          responseFormat.type === "json_schema" &&
+          (/response_format|json_schema|not supported|unsupported/i.test(message) || status === 400)
+        ) {
+          continue outer;
+        }
+
+        // Malformed JSON / schema mismatch → retry the same format.
+        const parseIssue = err instanceof SyntaxError || (err as { name?: string }).name === "ZodError";
+        const retryable = parseIssue || !status || status === 429 || status >= 500;
+        if (!retryable || attempt === 3) break;
+        await sleep(500 * 2 ** (attempt - 1));
+      }
     }
   }
 
@@ -137,7 +216,7 @@ async function runStructured<S extends z.ZodTypeAny>(opts: RunOptions<S>): Promi
     })
     .catch(() => {});
 
-  logger.error({ err: lastErr, feature: opts.feature }, "AI call failed");
+  logger.error({ err: lastErr, feature: opts.feature, provider: textProvider }, "AI call failed");
   throw new HttpError(502, "The AI service could not complete this request. Please try again.");
 }
 
@@ -651,13 +730,13 @@ export async function generateThumbnailImage(
   userId: string,
   prompt: string,
 ): Promise<GeneratedImage> {
-  if (!client) throw new HttpError(500, "OpenAI API key is not configured");
+  if (!imageClient) throw new HttpError(500, "OPENAI_API_KEY is not configured for image generation");
   await assertCredits(userId, 4);
 
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const res = await client.images.generate({
+      const res = await imageClient.images.generate({
         model: imageModel(),
         prompt:
           "Create a bold, high-CTR YouTube thumbnail in 16:9 composition. " +

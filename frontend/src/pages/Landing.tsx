@@ -27,7 +27,7 @@ export default function Landing() {
 
       <section className="mx-auto max-w-4xl px-6 pb-16 pt-16 text-center">
         <span className="inline-flex items-center gap-2 rounded-full border border-primary/30 bg-primary/10 px-4 py-1.5 text-xs font-medium text-blue-300">
-          <Sparkles size={14} /> Powered by OpenAI
+          <Sparkles size={14} /> Powered by DeepSeek
         </span>
         <h1 className="mt-6 text-4xl font-extrabold leading-tight text-white sm:text-6xl">
           Grow your channel with{" "}
