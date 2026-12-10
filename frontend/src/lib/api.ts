@@ -12,8 +12,23 @@ export const api = axios.create({
 
 export function apiErrorMessage(err: unknown): string {
   if (axios.isAxiosError(err)) {
-    const data = err.response?.data as { error?: string; details?: unknown } | undefined;
-    if (data?.error) return data.error;
+    const data = err.response?.data as
+      | { error?: string; details?: Record<string, string[] | string> }
+      | undefined;
+    if (data?.error) {
+      // Include the first field-level detail when available so validation
+      // errors are actionable instead of a generic "Validation failed".
+      const details = data.details;
+      if (details && typeof details === "object") {
+        const firstDetail = Object.values(details)
+          .flat()
+          .find((v) => typeof v === "string" && v.length > 0);
+        if (firstDetail && !data.error.includes(firstDetail)) {
+          return `${data.error} — ${firstDetail}`;
+        }
+      }
+      return data.error;
+    }
     if (err.response?.status === 401) return "Please sign in to continue.";
     return err.message;
   }

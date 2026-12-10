@@ -13,8 +13,13 @@ export function validate(schema: ZodTypeAny, part: Part = "body") {
       next();
     } catch (err) {
       if (err instanceof ZodError) {
+        const first = err.issues[0];
+        const field = first?.path.join(".");
+        const message = first
+          ? `${field ? `${field}: ` : ""}${first.message}`
+          : "Validation failed";
         return res.status(422).json({
-          error: "Validation failed",
+          error: message,
           details: err.flatten().fieldErrors,
         });
       }

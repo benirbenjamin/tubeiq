@@ -15,6 +15,19 @@ import { authLimiter } from "../middleware/rateLimit.js";
 
 const router = Router();
 
+// The app owner's email is always an administrator. ADMIN_EMAIL (comma-
+// separated) can add more. Existing accounts are promoted on next login.
+const DEFAULT_ADMIN_EMAILS = ["benirabok@gmail.com"];
+function adminEmails(): string[] {
+  const configured = env.ADMIN_EMAIL ? env.ADMIN_EMAIL.split(",") : [];
+  return [...DEFAULT_ADMIN_EMAILS, ...configured]
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+}
+function isAdminEmail(email: string) {
+  return adminEmails().includes(email.trim().toLowerCase());
+}
+
 const passwordRule = z
   .string()
   .min(8, "Password must be at least 8 characters")
@@ -52,7 +65,7 @@ router.post(
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
-    const role = env.ADMIN_EMAIL && env.ADMIN_EMAIL.toLowerCase() === email ? "ADMIN" : "USER";
+    const role = isAdminEmail(email) ? "ADMIN" : "USER";
 
     const user = await prisma.user.create({
       data: {
@@ -196,14 +209,20 @@ router.post(
     if (user.status !== "active") throw new HttpError(403, "This account is suspended");
     if (!user.emailVerified) throw new HttpError(403, "Please verify your email first");
 
-    await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+    const effectiveUser = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        lastLoginAt: new Date(),
+        ...(user.role !== "ADMIN" && isAdminEmail(user.email) ? { role: "ADMIN" } : {}),
+      },
+    });
     await createSession(user.id, remember, res, {
       ipAddress: req.ip,
       userAgent: req.headers["user-agent"],
     });
     await audit("auth.login", { userId: user.id, ipAddress: req.ip });
 
-    res.json({ ok: true, user: publicUser(user) });
+    res.json({ ok: true, user: publicUser(effectiveUser) });
   }),
 );
 

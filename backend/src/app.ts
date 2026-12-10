@@ -58,8 +58,22 @@ export function createApp() {
     }),
   );
 
-  app.get("/health", (_req, res) => {
-    res.json({ ok: true, service: "tubeiq-api", env: env.NODE_ENV, time: new Date().toISOString() });
+  app.get(["/health", "/api/health"], (_req, res) => {
+    res.json({
+      ok: true,
+      service: "tubeiq-api",
+      env: env.NODE_ENV,
+      time: new Date().toISOString(),
+      // Presence flags (never values) to help diagnose deployment env issues.
+      configured: {
+        database: Boolean(process.env.DATABASE_URL),
+        deepseek: Boolean(env.DEEPSEEK_API_KEY),
+        openai: Boolean(env.OPENAI_API_KEY),
+        google: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+        email: Boolean(env.RESEND_API_KEY && env.EMAIL_FROM),
+        redis: Boolean(env.REDIS_URL),
+      },
+    });
   });
 
   app.use("/api", apiLimiter, csrfGuard, loadSession);
