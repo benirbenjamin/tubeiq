@@ -77,6 +77,9 @@ export const env = {
   BACKEND_URL: backendUrl,
   GOOGLE_REDIRECT_URI:
     data.GOOGLE_REDIRECT_URI || `${backendUrl}/api/youtube/oauth/callback`,
+  // With a Resend key but no custom sender, fall back to Resend's test sender
+  // so password reset / verification emails still work.
+  EMAIL_FROM: data.EMAIL_FROM || (data.RESEND_API_KEY ? "TubeIQ <onboarding@resend.dev>" : undefined),
 };
 
 export const isProd = env.NODE_ENV === "production";

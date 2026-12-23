@@ -8,6 +8,7 @@ import { emailService, emailConfigured } from "../services/email.js";
 import { createSession, revokeSession, revokeAllSessions, clearSessionCookie } from "../services/session.js";
 import { ensureSubscription } from "../services/credits.js";
 import { audit } from "../services/audit.js";
+import { logger } from "../lib/logger.js";
 import { asyncHandler, HttpError } from "../middleware/error.js";
 import { validate } from "../middleware/validate.js";
 import { requireAuth } from "../middleware/auth.js";
@@ -256,6 +257,13 @@ router.post(
   authLimiter,
   validate(z.object({ email: z.string().email().toLowerCase() })),
   asyncHandler(async (req, res) => {
+    if (!emailConfigured && isProd) {
+      throw new HttpError(
+        503,
+        "Email delivery is not configured. Set RESEND_API_KEY (and EMAIL_FROM) to enable password reset.",
+      );
+    }
+
     const user = await prisma.user.findUnique({ where: { email: req.body.email } });
     if (user) {
       const raw = randomToken(32);
@@ -267,7 +275,14 @@ router.post(
         },
       });
       const resetUrl = `${env.APP_URL}/reset-password?token=${raw}`;
-      await emailService.sendPasswordReset(user.email, resetUrl);
+      try {
+        await emailService.sendPasswordReset(user.email, resetUrl);
+      } catch (err) {
+        logger.error({ err }, "Password reset email failed");
+        if (isProd) {
+          throw new HttpError(502, "Could not send the password reset email. Please contact support.");
+        }
+      }
       return res.json({ ok: true, ...(isProd ? {} : { resetToken: raw }) });
     }
     res.json({ ok: true });

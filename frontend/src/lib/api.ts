@@ -13,21 +13,38 @@ export const api = axios.create({
 export function apiErrorMessage(err: unknown): string {
   if (axios.isAxiosError(err)) {
     const data = err.response?.data as
-      | { error?: string; details?: Record<string, string[] | string> }
+      | { error?: unknown; message?: unknown; details?: Record<string, string[] | string> }
+      | string
       | undefined;
-    if (data?.error) {
-      // Include the first field-level detail when available so validation
-      // errors are actionable instead of a generic "Validation failed".
-      const details = data.details;
-      if (details && typeof details === "object") {
-        const firstDetail = Object.values(details)
-          .flat()
-          .find((v) => typeof v === "string" && v.length > 0);
-        if (firstDetail && !data.error.includes(firstDetail)) {
-          return `${data.error} — ${firstDetail}`;
+
+    if (data && typeof data === "object") {
+      const candidate = data.error ?? data.message;
+
+      if (typeof candidate === "string" && candidate.trim()) {
+        const details = data.details;
+        if (details && typeof details === "object") {
+          const firstDetail = Object.values(details)
+            .flat()
+            .find((v) => typeof v === "string" && v.length > 0);
+          if (firstDetail && !candidate.includes(firstDetail)) {
+            return `${candidate} — ${firstDetail}`;
+          }
         }
+        return candidate;
       }
-      return data.error;
+
+      if (candidate && typeof candidate === "object") {
+        const inner = (candidate as { message?: unknown; error?: unknown });
+        if (typeof inner.message === "string") return inner.message;
+        if (typeof inner.error === "string") return inner.error;
+      }
+    }
+
+    if (typeof data === "string" && data.trim() && !data.trim().startsWith("<")) {
+      return data.slice(0, 300);
+    }
+    if (err.response?.status === 404) {
+      return "API endpoint not found. The backend function may not be deployed correctly.";
     }
     if (err.response?.status === 401) return "Please sign in to continue.";
     return err.message;
