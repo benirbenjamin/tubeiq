@@ -6,6 +6,7 @@ import { requireAdmin } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { getQueueCounts } from "../workers/queues.js";
 import { getAdminPaymentConfig, savePaymentConfig } from "../services/payments.js";
+import { emailService } from "../services/email.js";
 
 const router = Router();
 router.use(requireAdmin);
@@ -211,7 +212,31 @@ router.patch(
     }),
   ),
   asyncHandler(async (req, res) => {
+    const existing = await prisma.supportTicket.findUnique({
+      where: { id: req.params.id },
+      include: { user: { select: { email: true, fullName: true } } },
+    });
+    if (!existing) throw new HttpError(404, "Ticket not found");
+
     const ticket = await prisma.supportTicket.update({ where: { id: req.params.id }, data: req.body });
+    const reply = typeof req.body.adminReply === "string" ? req.body.adminReply.trim() : "";
+    if (reply && reply !== existing.adminReply) {
+      await prisma.notification.create({
+        data: {
+          userId: existing.userId,
+          type: "ticket",
+          title: "Support replied to your ticket",
+          body: `${ticket.subject}: ${reply.slice(0, 180)}`,
+        },
+      });
+      if (existing.user?.email) {
+        await emailService.sendSupportReplyToUser(existing.user.email, {
+          subject: ticket.subject,
+          message: ticket.message,
+          adminReply: reply,
+        });
+      }
+    }
     res.json({ ticket });
   }),
 );

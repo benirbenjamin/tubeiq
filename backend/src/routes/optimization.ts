@@ -9,6 +9,38 @@ import { audit } from "../services/audit.js";
 
 const router = Router();
 
+/** Parses either comma/newline-separated keywords or YouTube's quoted format. */
+function parseKeywordList(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const quoted = [...trimmed.matchAll(/"([^"]+)"/g)].map((m) => m[1].trim()).filter(Boolean);
+  const base =
+    quoted.length >= 2
+      ? quoted
+      : trimmed
+          .split(/[,\n;]+/)
+          .map((s) => s.replace(/^["']|["']$/g, "").trim());
+  const unique = Array.from(new Set(base.filter(Boolean)));
+  const out: string[] = [];
+  let length = 0;
+  for (const keyword of unique) {
+    const token = keyword.includes(" ") ? `"${keyword}"` : keyword;
+    // YouTube channel keywords are limited to 500 characters total.
+    if (length + token.length + 1 > 480) break;
+    out.push(keyword);
+    length += token.length + 1;
+  }
+  return out;
+}
+
+async function channelConnection(userId: string, channelId: string) {
+  const conn = await prisma.youTubeConnection.findFirst({
+    where: { userId, channels: { some: { id: channelId } }, revoked: false },
+  });
+  if (!conn) throw new HttpError(422, "No active YouTube connection for this channel");
+  return conn;
+}
+
 router.get(
   "/",
   requireAuth,
@@ -73,51 +105,87 @@ router.post(
     let before: unknown;
     let after: unknown;
     let execute: (() => Promise<unknown>) | null = null;
+    let channelTitleValue: string | null = null;
+    let channelDescriptionValue: string | null = null;
+    let channelKeywordList: string[] | null = null;
 
     switch (rec.type) {
       case "title": {
-        if (!video) throw new HttpError(422, "This recommendation is not tied to a video");
-        operation = "update_title";
-        before = { title: video.title };
-        after = { title: value };
-        execute = () => updateVideoMetadata(video.channel.connectionId, video.youtubeId, { title: value });
+        if (video) {
+          operation = "update_title";
+          before = { title: video.title };
+          after = { title: value };
+          execute = () =>
+            updateVideoMetadata(video.channel.connectionId, video.youtubeId, { title: value });
+        } else if (channel) {
+          const conn = await channelConnection(req.user!.id, channel.id);
+          const title = value.slice(0, 100);
+          channelTitleValue = title;
+          operation = "update_channel_title";
+          before = { title: channel.title };
+          after = { title };
+          execute = () => updateChannelMetadata(conn.id, channel.youtubeId, { title });
+        } else {
+          throw new HttpError(422, "This recommendation is not tied to a video or channel");
+        }
         break;
       }
       case "description": {
-        if (!video) throw new HttpError(422, "This recommendation is not tied to a video");
-        operation = "update_description";
-        before = { description: video.description };
-        after = { description: value };
-        execute = () =>
-          updateVideoMetadata(video.channel.connectionId, video.youtubeId, { description: value });
+        if (video) {
+          operation = "update_description";
+          before = { description: video.description };
+          after = { description: value };
+          execute = () =>
+            updateVideoMetadata(video.channel.connectionId, video.youtubeId, { description: value });
+        } else if (channel) {
+          const conn = await channelConnection(req.user!.id, channel.id);
+          const description = value.slice(0, 1000);
+          channelDescriptionValue = description;
+          operation = "update_channel_description";
+          before = { description: channel.description };
+          after = { description };
+          execute = () => updateChannelMetadata(conn.id, channel.youtubeId, { description });
+        } else {
+          throw new HttpError(422, "This recommendation is not tied to a video or channel");
+        }
         break;
       }
       case "keywords": {
-        if (!video) throw new HttpError(422, "This recommendation is not tied to a video");
-        const tags =
-          req.body.tags ??
-          value
-            .split(",")
-            .map((t: string) => t.trim())
-            .filter(Boolean)
-            .slice(0, 15);
-        operation = "update_keywords";
-        before = { tags: video.tags };
-        after = { tags };
-        execute = () => updateVideoMetadata(video.channel.connectionId, video.youtubeId, { tags });
+        if (video) {
+          const tags =
+            req.body.tags ??
+            value
+              .split(",")
+              .map((t: string) => t.trim())
+              .filter(Boolean)
+              .slice(0, 15);
+          operation = "update_keywords";
+          before = { tags: video.tags };
+          after = { tags };
+          execute = () => updateVideoMetadata(video.channel.connectionId, video.youtubeId, { tags });
+        } else if (channel) {
+          const conn = await channelConnection(req.user!.id, channel.id);
+          const keywords = parseKeywordList(value);
+          if (!keywords.length) throw new HttpError(422, "No valid keywords found in the suggestion");
+          channelKeywordList = keywords;
+          operation = "update_channel_keywords";
+          before = { keywords: channel.keywords ? parseKeywordList(channel.keywords) : [] };
+          after = { keywords };
+          execute = () => updateChannelMetadata(conn.id, channel.youtubeId, { keywords });
+        } else {
+          throw new HttpError(422, "This recommendation is not tied to a video or channel");
+        }
         break;
       }
       case "channel_description": {
         if (!channel) throw new HttpError(422, "This recommendation is not tied to a channel");
-        const conn = await prisma.youTubeConnection.findFirst({
-          where: { userId: req.user!.id, channels: { some: { id: channel.id } } },
-        });
-        if (!conn) throw new HttpError(422, "No connection for this channel");
+        const conn = await channelConnection(req.user!.id, channel.id);
+        const description = value.slice(0, 1000);
+        channelDescriptionValue = description;
         operation = "update_channel_description";
         before = { description: channel.description };
-        after = { description: value };
-        execute = () =>
-          updateChannelMetadata(conn.id, channel.youtubeId, { description: value });
+        after = { description };
+        execute = () => updateChannelMetadata(conn.id, channel.youtubeId, { description });
         break;
       }
       case "thumbnail":
@@ -126,7 +194,10 @@ router.post(
           "Use the Thumbnail Studio to generate and apply a thumbnail image with approval.",
         );
       default:
-        throw new HttpError(422, `Automated apply is not supported for type "${rec.type}".`);
+        throw new HttpError(
+          422,
+          `Automated apply is not supported for type "${rec.type}". You can dismiss it or apply it manually in YouTube Studio.`,
+        );
     }
 
     if (!execute) throw new HttpError(422, "This operation cannot be applied automatically.");
@@ -161,6 +232,14 @@ router.post(
             ...(rec.type === "keywords" && req.body.tags ? { tags: req.body.tags } : {}),
           },
         });
+      } else if (channel) {
+        const data: { title?: string; description?: string; keywords?: string } = {};
+        if (channelTitleValue) data.title = channelTitleValue;
+        if (channelDescriptionValue) data.description = channelDescriptionValue;
+        if (channelKeywordList) data.keywords = channelKeywordList.join(", ");
+        if (Object.keys(data).length) {
+          await prisma.youTubeChannel.update({ where: { id: channel.id }, data });
+        }
       }
 
       await audit("optimization.applied", {
@@ -207,29 +286,64 @@ router.post(
   asyncHandler(async (req, res) => {
     const entry = await prisma.optimizationHistory.findFirst({
       where: { id: req.params.id, userId: req.user!.id },
-      include: { video: { include: { channel: true } } },
+      include: {
+        video: { include: { channel: true } },
+        recommendation: { select: { channelId: true } },
+      },
     });
     if (!entry) throw new HttpError(404, "History entry not found");
     if (entry.status !== "success") throw new HttpError(422, "Only successful operations can be rolled back");
-    if (!entry.video) throw new HttpError(422, "Rollback requires a linked video");
 
-    const before = entry.beforeValue as { title?: string; description?: string; tags?: string[] };
-    const conn = entry.video.channel.connectionId;
+    const before = entry.beforeValue as {
+      title?: string;
+      description?: string;
+      tags?: string[];
+      keywords?: string[];
+    };
 
-    if (entry.operation === "update_title" && before.title) {
-      await updateVideoMetadata(conn, entry.video.youtubeId, { title: before.title });
-      await prisma.youTubeVideo.update({ where: { id: entry.video.id }, data: { title: before.title } });
-    } else if (entry.operation === "update_description") {
-      await updateVideoMetadata(conn, entry.video.youtubeId, { description: before.description ?? "" });
-      await prisma.youTubeVideo.update({
-        where: { id: entry.video.id },
-        data: { description: before.description ?? "" },
+    if (entry.video) {
+      const conn = entry.video.channel.connectionId;
+      if (entry.operation === "update_title" && before.title) {
+        await updateVideoMetadata(conn, entry.video.youtubeId, { title: before.title });
+        await prisma.youTubeVideo.update({ where: { id: entry.video.id }, data: { title: before.title } });
+      } else if (entry.operation === "update_description") {
+        await updateVideoMetadata(conn, entry.video.youtubeId, { description: before.description ?? "" });
+        await prisma.youTubeVideo.update({
+          where: { id: entry.video.id },
+          data: { description: before.description ?? "" },
+        });
+      } else if (entry.operation === "update_keywords" && before.tags) {
+        await updateVideoMetadata(conn, entry.video.youtubeId, { tags: before.tags });
+        await prisma.youTubeVideo.update({ where: { id: entry.video.id }, data: { tags: before.tags } });
+      } else {
+        throw new HttpError(422, "This operation cannot be rolled back automatically.");
+      }
+    } else if (entry.recommendation?.channelId) {
+      const channel = await prisma.youTubeChannel.findFirst({
+        where: { id: entry.recommendation.channelId, userId: req.user!.id },
       });
-    } else if (entry.operation === "update_keywords" && before.tags) {
-      await updateVideoMetadata(conn, entry.video.youtubeId, { tags: before.tags });
-      await prisma.youTubeVideo.update({ where: { id: entry.video.id }, data: { tags: before.tags } });
+      if (!channel) throw new HttpError(404, "Channel not found");
+      const conn = await channelConnection(req.user!.id, channel.id);
+      if (entry.operation === "update_channel_title" && before.title) {
+        await updateChannelMetadata(conn.id, channel.youtubeId, { title: before.title });
+        await prisma.youTubeChannel.update({ where: { id: channel.id }, data: { title: before.title } });
+      } else if (entry.operation === "update_channel_description") {
+        await updateChannelMetadata(conn.id, channel.youtubeId, { description: before.description ?? "" });
+        await prisma.youTubeChannel.update({
+          where: { id: channel.id },
+          data: { description: before.description ?? "" },
+        });
+      } else if (entry.operation === "update_channel_keywords" && before.keywords) {
+        await updateChannelMetadata(conn.id, channel.youtubeId, { keywords: before.keywords });
+        await prisma.youTubeChannel.update({
+          where: { id: channel.id },
+          data: { keywords: before.keywords.join(", ") },
+        });
+      } else {
+        throw new HttpError(422, "This operation cannot be rolled back automatically.");
+      }
     } else {
-      throw new HttpError(422, "This operation cannot be rolled back automatically.");
+      throw new HttpError(422, "Rollback requires a linked video or channel");
     }
 
     await prisma.optimizationHistory.update({

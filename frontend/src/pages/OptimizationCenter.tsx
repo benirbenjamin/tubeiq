@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { Sparkles, Check, X, RotateCcw, History } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
@@ -31,6 +32,8 @@ interface HistoryRow {
 }
 
 type Tab = "pending" | "applied" | "dismissed" | "history";
+
+const AUTO_APPLICABLE = new Set(["title", "description", "keywords", "channel_description"]);
 
 export default function OptimizationCenter() {
   const [tab, setTab] = useState<Tab>("pending");
@@ -185,11 +188,19 @@ export default function OptimizationCenter() {
               </div>
 
               {tab === "pending" && (
-                <div className="mt-3 flex gap-2">
-                  {r.type !== "thumbnail" && (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {AUTO_APPLICABLE.has(r.type) ? (
                     <Button size="sm" variant="gradient" loading={busy === r.id} onClick={() => apply(r)}>
                       <Check size={14} /> Apply
                     </Button>
+                  ) : r.type === "thumbnail" ? (
+                    <Link to="/thumbnails">
+                      <Button size="sm" variant="outline">Open Thumbnail Studio</Button>
+                    </Link>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">
+                      This suggestion can't be applied automatically — apply it manually in YouTube Studio or dismiss it.
+                    </span>
                   )}
                   <Button size="sm" variant="outline" loading={busy === r.id} onClick={() => dismiss(r.id)}>
                     <X size={14} /> Dismiss

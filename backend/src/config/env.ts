@@ -29,6 +29,14 @@ const schema = z.object({
 
   RESEND_API_KEY: z.string().optional(),
   EMAIL_FROM: z.string().optional(),
+  // SMTP fallback / alternative provider
+  SMTP_HOST: z.string().optional(),
+  SMTP_PORT: z.coerce.number().optional(),
+  SMTP_SECURE: z.string().optional(),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASS: z.string().optional(),
+  SMTP_FROM: z.string().optional(),
+  ADMIN_NOTIFY_EMAIL: z.string().optional(),
 
   // BenixPay (optional env fallback; admin can also configure in the panel).
   BENIXPAY_BASE_URL: z.string().optional(),
@@ -36,6 +44,7 @@ const schema = z.object({
   BENIXPAY_WEBHOOK_SECRET: z.string().optional(),
   BENIXPAY_CURRENCY: z.string().optional(),
   BENIXPAY_USD_RWF_RATE: z.coerce.number().optional(),
+  EXCHANGE_RATE_API_URL: z.string().optional(),
   CREDITS_PER_USD: z.coerce.number().optional(),
   MIN_CREDIT_PURCHASE_USD: z.coerce.number().optional(),
   MAX_CREDIT_PURCHASE_USD: z.coerce.number().optional(),

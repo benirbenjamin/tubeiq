@@ -145,6 +145,7 @@ router.post(
     });
 
     for (const r of analysis.recommendations) {
+      if (!["title", "description", "keywords", "thumbnail"].includes(r.type)) continue;
       await prisma.aIRecommendation.create({
         data: {
           userId: req.user!.id,
@@ -164,6 +165,15 @@ router.post(
     await prisma.youTubeVideo.update({
       where: { id: video.id },
       data: { optimizationStatus: "analyzed" },
+    });
+
+    await prisma.notification.create({
+      data: {
+        userId: req.user!.id,
+        type: "analysis",
+        title: "Video analysis ready",
+        body: `${video.title}: new suggestions are ready in the Optimization Center.`,
+      },
     });
 
     res.json({ analysis });

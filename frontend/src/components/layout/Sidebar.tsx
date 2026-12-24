@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { NavLink } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -15,8 +16,10 @@ import {
   Settings,
   HelpCircle,
   Shield,
+  Bell,
   X,
 } from "lucide-react";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/store/auth";
 
@@ -33,6 +36,7 @@ const items = [
   { to: "/analytics", label: "Analytics", icon: BarChart3 },
   { to: "/channels", label: "Connected Channels", icon: Youtube },
   { to: "/subscription", label: "Subscription", icon: CreditCard },
+  { to: "/notifications", label: "Notifications", icon: Bell },
   { to: "/settings", label: "Settings", icon: Settings },
   { to: "/help", label: "Help", icon: HelpCircle },
 ];
@@ -47,6 +51,25 @@ export function Sidebar({
   collapsed: boolean;
 }) {
   const { user } = useAuth();
+  const [pending, setPending] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const { data } = await api.get<{ pendingOptimizations?: number }>("/channels/summary");
+        if (active) setPending(Number(data.pendingOptimizations ?? 0));
+      } catch {
+        /* ignore */
+      }
+    };
+    void load();
+    const t = setInterval(load, 30_000);
+    return () => {
+      active = false;
+      clearInterval(t);
+    };
+  }, []);
 
   return (
     <>
@@ -91,6 +114,11 @@ export function Sidebar({
             >
               <Icon size={18} className="shrink-0" />
               {!collapsed && <span className="truncate">{label}</span>}
+              {to === "/optimization" && pending > 0 && (
+                <span className="ml-auto rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">
+                  {pending > 99 ? "99+" : pending}
+                </span>
+              )}
             </NavLink>
           ))}
 

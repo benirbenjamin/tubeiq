@@ -7,6 +7,7 @@ import { syncChannel } from "../services/sync.js";
 import { computeChannelHealth } from "../services/scoring.js";
 import { ai, activeTextModelName } from "../services/openai.js";
 import { buildChannelContext } from "../services/sync.js";
+import { emailService } from "../services/email.js";
 import { logger } from "../lib/logger.js";
 
 const router = Router();
@@ -211,7 +212,10 @@ router.post(
       },
     });
 
+    const supportedChannelTypes = new Set(["title", "description", "keywords", "channel_description"]);
+    let createdRecommendations = 0;
     for (const r of analysis.priorityRecommendations) {
+      if (!supportedChannelTypes.has(r.type)) continue;
       await prisma.aIRecommendation.create({
         data: {
           userId: req.user!.id,
@@ -225,7 +229,18 @@ router.post(
           sourceAnalysisId: record.id,
         },
       });
+      createdRecommendations++;
     }
+
+    await prisma.notification.create({
+      data: {
+        userId: req.user!.id,
+        type: "analysis",
+        title: "Channel analysis ready",
+        body: `${channel.title}: ${createdRecommendations} recommendation${createdRecommendations === 1 ? "" : "s"} ready in the Optimization Center.`,
+      },
+    });
+    await emailService.sendAnalysisReady(req.user!.email, channel.title, createdRecommendations);
 
     res.json({ analysis, health });
   }),

@@ -30,6 +30,7 @@ import ConnectedChannels from "@/pages/ConnectedChannels";
 import Subscription from "@/pages/Subscription";
 import Settings from "@/pages/Settings";
 import Help from "@/pages/Help";
+import Notifications from "@/pages/Notifications";
 import Admin from "@/pages/Admin";
 
 export default function App() {
@@ -73,6 +74,7 @@ export default function App() {
         <Route path="channels" element={<ConnectedChannels />} />
         <Route path="subscription" element={<Subscription />} />
         <Route path="settings" element={<Settings />} />
+        <Route path="notifications" element={<Notifications />} />
         <Route path="help" element={<Help />} />
         <Route
           path="admin"

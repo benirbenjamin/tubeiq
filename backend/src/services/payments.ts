@@ -2,10 +2,55 @@ import crypto from "node:crypto";
 import { env } from "../config/env.js";
 import { prisma } from "../lib/prisma.js";
 import { encrypt, decrypt } from "../lib/crypto.js";
+import { cache } from "../lib/redis.js";
 import { logger } from "../lib/logger.js";
 import { audit } from "./audit.js";
+import { emailService } from "./email.js";
 
 const SETTING_KEY = "payment";
+const FX_CACHE_KEY = "fx:usd:rwf";
+const FX_TTL_SECONDS = 6 * 60 * 60;
+const DEFAULT_FX_URL = "https://open.er-api.com/v6/latest/USD";
+
+let fxMemo: { rate: number; at: number } | null = null;
+
+/**
+ * Live USD -> RWF rate from an exchange-rate API (cached for 6 hours).
+ * Falls back to the admin-configured manual rate only if the API is unreachable.
+ */
+export async function getUsdRwfRate(
+  fallback: number,
+): Promise<{ rate: number; source: "live" | "manual" }> {
+  const now = Date.now();
+  if (fxMemo && now - fxMemo.at < FX_TTL_SECONDS * 1000) {
+    return { rate: fxMemo.rate, source: "live" };
+  }
+
+  const cached = await cache.get<number>(FX_CACHE_KEY);
+  if (typeof cached === "number" && Number.isFinite(cached) && cached > 0) {
+    fxMemo = { rate: cached, at: now };
+    return { rate: cached, source: "live" };
+  }
+
+  try {
+    const url = env.EXCHANGE_RATE_API_URL || DEFAULT_FX_URL;
+    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) throw new Error(`FX API responded with ${res.status}`);
+    const data = (await res.json()) as {
+      rates?: Record<string, number>;
+      conversion_rates?: Record<string, number>;
+    };
+    const rate = Number(data.rates?.RWF ?? data.conversion_rates?.RWF);
+    if (!Number.isFinite(rate) || rate <= 0) throw new Error("RWF rate missing in FX response");
+    fxMemo = { rate, at: now };
+    await cache.set(FX_CACHE_KEY, rate, FX_TTL_SECONDS);
+    logger.info({ rate }, "Fetched live USD->RWF exchange rate");
+    return { rate, source: "live" };
+  } catch (err) {
+    logger.warn({ err }, "Live exchange rate unavailable; using manual fallback rate");
+    return { rate: fallback, source: "manual" };
+  }
+}
 
 export interface PaymentConfig {
   enabled: boolean;
@@ -89,13 +134,17 @@ export async function getPaymentConfig(): Promise<PaymentConfig> {
 /** Safe subset for the frontend (never includes secrets). */
 export async function getPublicPaymentConfig() {
   const cfg = await getPaymentConfig();
+  const fx = await getUsdRwfRate(cfg.usdToRwfRate);
   return {
     enabled: cfg.enabled,
     currency: cfg.currency,
     creditsPerUsd: cfg.creditsPerUsd,
     minCreditPurchaseUsd: cfg.minCreditPurchaseUsd,
     maxCreditPurchaseUsd: cfg.maxCreditPurchaseUsd,
-    usdToRwfRate: cfg.usdToRwfRate,
+    // Live rate when available; manual fallback otherwise.
+    usdToRwfRate: fx.rate,
+    rateSource: fx.source,
+    manualUsdToRwfRate: cfg.usdToRwfRate,
   };
 }
 
@@ -318,6 +367,22 @@ export async function fulfillOrder(reference: string, eventData?: Record<string,
     userId: order.userId,
     metadata: { reference, purpose: order.purpose, credits: order.credits, tier: order.tier },
   });
+
+  const user = await prisma.user.findUnique({
+    where: { id: order.userId },
+    select: { email: true },
+  });
+  if (user?.email) {
+    await emailService.sendPaymentReceipt(user.email, {
+      reference: order.reference,
+      purpose: order.purpose,
+      credits: order.credits,
+      tier: order.tier,
+      amountUsd: order.amountUsd,
+      amountRwf: order.amountRwf,
+      currency: order.currency,
+    });
+  }
 
   return result;
 }

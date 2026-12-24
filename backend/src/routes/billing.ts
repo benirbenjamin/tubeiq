@@ -12,6 +12,7 @@ import {
   createBenixPayCheckout,
   verifyWebhookSignature,
   fulfillOrder,
+  getUsdRwfRate,
 } from "../services/payments.js";
 import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth, requireVerified } from "../middleware/auth.js";
@@ -205,10 +206,15 @@ router.post(
       if (credits < 1) throw new HttpError(422, "Amount is too small to buy credits.");
     }
 
-    const amountRwf =
-      config.currency === "RWF"
-        ? Math.max(1, Math.round(amountUsd * config.usdToRwfRate))
-        : Math.round(amountUsd * 100) / 100;
+    let amountRwf = Math.round(amountUsd * 100) / 100;
+    let rateUsed = config.usdToRwfRate;
+    let rateSource: "live" | "manual" = "manual";
+    if (config.currency === "RWF") {
+      const fx = await getUsdRwfRate(config.usdToRwfRate);
+      rateUsed = fx.rate;
+      rateSource = fx.source;
+      amountRwf = Math.max(1, Math.round(amountUsd * fx.rate));
+    }
 
     const reference = makeReference();
     const origin = requestOrigin(req);
@@ -227,7 +233,8 @@ router.post(
         status: "pending",
         metadata: {
           creditsPerUsd: config.creditsPerUsd,
-          usdToRwfRate: config.usdToRwfRate,
+          usdToRwfRate: rateUsed,
+          rateSource,
           redirectUrl,
         },
       },

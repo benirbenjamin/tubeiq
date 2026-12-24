@@ -9,6 +9,7 @@ import { prisma } from "../lib/prisma.js";
 import { QUEUE_NAMES, scheduleRepeatableJobs } from "./queues.js";
 import { syncChannel, buildChannelContext } from "../services/sync.js";
 import { ai, generateThumbnailImage, activeTextModelName } from "../services/openai.js";
+import { emailService } from "../services/email.js";
 import { computeChannelHealth } from "../services/scoring.js";
 
 const connection = { url: env.REDIS_URL, maxRetriesPerRequest: null as null };
@@ -105,7 +106,21 @@ const aiWorker = new Worker(
         },
       });
 
-      await registerRecommendations(userId, channelId, null, analysis.priorityRecommendations);
+      await registerRecommendations(userId, channelId, null, analysis.priorityRecommendations.filter((r) =>
+        ["title", "description", "keywords", "channel_description"].includes(r.type),
+      ));
+      await prisma.notification.create({
+        data: {
+          userId,
+          type: "analysis",
+          title: "Channel analysis ready",
+          body: `${dbChannel?.title ?? "Your channel"}: recommendations are ready in the Optimization Center.`,
+        },
+      });
+      const owner = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+      if (owner?.email && dbChannel) {
+        await emailService.sendAnalysisReady(owner.email, dbChannel.title, analysis.priorityRecommendations.length);
+      }
       return { ok: true, overall: health.overall };
     }
 
@@ -144,7 +159,17 @@ const aiWorker = new Worker(
         where: { id: videoId },
         data: { optimizationStatus: "analyzed" },
       });
-      await registerRecommendations(userId, video.channelId, videoId, analysis.recommendations);
+      await registerRecommendations(userId, video.channelId, videoId, analysis.recommendations.filter((r) =>
+        ["title", "description", "keywords", "thumbnail"].includes(r.type),
+      ));
+      await prisma.notification.create({
+        data: {
+          userId,
+          type: "analysis",
+          title: "Video analysis ready",
+          body: `${video.title}: suggestions are ready in the Optimization Center.`,
+        },
+      });
       return { ok: true };
     }
 

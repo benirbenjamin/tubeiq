@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma.js";
 import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
+import { emailService } from "../services/email.js";
 
 const router = Router();
 
@@ -102,6 +103,35 @@ router.post(
         priority: req.body.priority ?? "normal",
       },
     });
+
+    // In-app notification for the user + admins, and email to admins.
+    await prisma.notification.create({
+      data: {
+        userId: req.user!.id,
+        type: "ticket",
+        title: "Support ticket received",
+        body: `We received "${ticket.subject}". We'll reply here and by email.`,
+      },
+    });
+    const admins = await prisma.user.findMany({
+      where: { role: "ADMIN" },
+      select: { id: true },
+    });
+    for (const admin of admins) {
+      await prisma.notification.create({
+        data: {
+          userId: admin.id,
+          type: "ticket",
+          title: "New support ticket",
+          body: `${req.user!.fullName} (${req.user!.email}): ${ticket.subject}`,
+        },
+      });
+    }
+    await emailService.sendSupportTicketToAdmin(ticket, {
+      email: req.user!.email,
+      fullName: req.user!.fullName,
+    });
+
     res.status(201).json({ ticket });
   }),
 );

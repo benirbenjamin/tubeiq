@@ -573,7 +573,9 @@ function PaymentSettingsCard({
               </Select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-muted-foreground">USD → RWF rate</label>
+              <label className="mb-1 block text-xs text-muted-foreground">
+                Fallback USD → RWF rate (live exchange-rate API is used first)
+              </label>
               <Input
                 type="number"
                 value={form.usdToRwfRate}

@@ -409,7 +409,7 @@ export async function updateVideoMetadata(
 export async function updateChannelMetadata(
   connectionId: string,
   channelYoutubeId: string,
-  patch: { description?: string; keywords?: string[]; country?: string },
+  patch: { title?: string; description?: string; keywords?: string[]; country?: string },
 ) {
   const auth = await getAuthedClient(connectionId);
   const youtube = google.youtube({ version: "v3", auth });
@@ -427,6 +427,7 @@ export async function updateChannelMetadata(
       brandingSettings: {
         channel: {
           ...(branding.channel ?? {}),
+          title: patch.title ?? branding.channel?.title,
           description: patch.description ?? branding.channel?.description,
           keywords: patch.keywords
             ? patch.keywords.map((k) => (k.includes(" ") ? `"${k}"` : k)).join(" ")

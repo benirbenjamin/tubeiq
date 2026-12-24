@@ -53,6 +53,8 @@ interface PayConfig {
   minCreditPurchaseUsd: number;
   maxCreditPurchaseUsd: number;
   usdToRwfRate: number;
+  rateSource?: "live" | "manual";
+  manualUsdToRwfRate?: number;
 }
 
 const PRESETS = [0.5, 1, 3, 5, 10];
@@ -305,7 +307,7 @@ export default function Subscription() {
             </div>
             <p className="text-xs text-muted-foreground">
               {config?.currency === "RWF"
-                ? `≈ ${Math.round(creditAmount * (config?.usdToRwfRate ?? 1400)).toLocaleString()} RWF`
+                ? `≈ ${Math.round(creditAmount * (config?.usdToRwfRate ?? 1400)).toLocaleString()} RWF (${config?.rateSource === "live" ? "live rate" : "fallback rate"})`
                 : ""}
             </p>
           </div>
