@@ -86,7 +86,8 @@ export function csrfGuard(req: Request, res: Response, next: NextFunction) {
   const method = req.method.toUpperCase();
   if (["GET", "HEAD", "OPTIONS"].includes(method)) return next();
   // Payment webhooks are authenticated by HMAC signature, not cookies.
-  if (req.originalUrl?.startsWith("/api/billing/webhook")) return next();
+  const fullUrl = req.originalUrl || req.url || "";
+  if (fullUrl.includes("/billing/webhook")) return next();
   const header = req.headers["x-requested-with"];
   if (header !== "tubeiq") {
     return res.status(403).json({ error: "CSRF check failed" });
