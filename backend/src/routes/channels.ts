@@ -10,8 +10,9 @@ import { buildChannelContext } from "../services/sync.js";
 import { emailService } from "../services/email.js";
 import { logger } from "../lib/logger.js";
 import { loadChannelAudit } from "../services/channelAudit.js";
-import { updateChannelMetadata } from "../services/youtube.js";
+import { updateChannelMetadata, updateVideoMetadata } from "../services/youtube.js";
 import { parseKeywordList } from "../lib/keywords.js";
+import { cleanTitle, cleanDescription } from "../services/contentAudit.js";
 import { audit } from "../services/audit.js";
 import { z } from "zod";
 import { validate } from "../middleware/validate.js";
@@ -145,6 +146,232 @@ router.get(
     if (!channel) throw new HttpError(404, "Channel not found");
     const { audit: result } = await loadChannelAudit(channel.id);
     res.json({ audit: result });
+  }),
+);
+
+/** Apply the audited channel + video fixes to YouTube after explicit approval. */
+router.post(
+  "/:id/audit/apply-all",
+  requireAuth,
+  requireVerified,
+  validate(z.object({ approved: z.literal(true) })),
+  asyncHandler(async (req, res) => {
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: req.params.id, userId: req.user!.id },
+      include: { connection: true },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+    if (channel.connection.revoked) {
+      throw new HttpError(422, "YouTube connection is revoked. Reconnect the channel before applying changes.");
+    }
+
+    const { audit } = await loadChannelAudit(channel.id);
+    const dbVideos = await prisma.youTubeVideo.findMany({ where: { channelId: channel.id } });
+    const videoMap = new Map(dbVideos.map((v) => [v.id, v]));
+
+    const flagged = audit.videoAudits
+      .filter((a) => a.issues.length > 0 || a.score < 70)
+      .sort((a, b) => a.score - b.score)
+      .slice(0, 6);
+
+    const videosInput: Array<{
+      videoId: string;
+      title: string;
+      description: string;
+      tags: string[];
+      score: number;
+      issues: string[];
+    }> = [];
+    for (const a of flagged) {
+      const v = videoMap.get(a.videoId);
+      if (!v) continue;
+      videosInput.push({
+        videoId: v.id,
+        title: v.title,
+        description: (v.description ?? "").slice(0, 1000),
+        tags: v.tags,
+        score: a.score,
+        issues: a.issues.slice(0, 6).map((i) => `${i.code}: ${i.message}`),
+      });
+    }
+
+    let fixes: Awaited<ReturnType<typeof ai.generateAuditFixes>> | null = null;
+    let usedAi = false;
+    let aiError: string | null = null;
+    try {
+      fixes = await ai.generateAuditFixes(req.user!.id, await buildChannelContext(channel.id), {
+        channelAudit: {
+          overallContentScore: audit.overallContentScore,
+          monetization: audit.monetization,
+          reusedContent: audit.reusedContent,
+          contentStrategy: audit.contentStrategy,
+          coreIssues: audit.coreIssues.slice(0, 8),
+        },
+        videos: videosInput,
+      });
+      usedAi = true;
+    } catch (err) {
+      aiError = err instanceof Error ? err.message : "AI fixes unavailable";
+      logger.warn({ err, channelId: channel.id }, "Audit apply-all AI failed; using deterministic cleanup");
+    }
+
+    type ApplyResult = {
+      scope: "channel" | "video";
+      id: string;
+      title: string;
+      status: "applied" | "failed" | "unchanged";
+      error?: string;
+    };
+    const results: ApplyResult[] = [];
+
+    // 1. Channel branding
+    let newChannelTitle = channel.title;
+    let newChannelDescription = channel.description ?? "";
+    let newKeywordsString = channel.keywords ?? "";
+    let keywordsList: string[] | undefined;
+
+    if (fixes) {
+      newChannelTitle = cleanTitle(fixes.channel.title) || channel.title;
+      newChannelDescription = cleanDescription(fixes.channel.description) || (channel.description ?? "");
+      keywordsList = parseKeywordList(fixes.channel.keywords.join(", "));
+      if (keywordsList.length) newKeywordsString = keywordsList.join(", ");
+    } else {
+      newChannelTitle = cleanTitle(channel.title) || channel.title;
+      newChannelDescription = cleanDescription(channel.description ?? "");
+    }
+
+    const channelChanged =
+      newChannelTitle !== channel.title ||
+      newChannelDescription !== (channel.description ?? "") ||
+      newKeywordsString !== (channel.keywords ?? "");
+
+    if (channelChanged) {
+      try {
+        await updateChannelMetadata(channel.connectionId, channel.youtubeId, {
+          ...(newChannelTitle !== channel.title ? { title: newChannelTitle } : {}),
+          ...(newChannelDescription !== (channel.description ?? "") ? { description: newChannelDescription } : {}),
+          ...(keywordsList && keywordsList.length ? { keywords: keywordsList } : {}),
+        });
+        await prisma.youTubeChannel.update({
+          where: { id: channel.id },
+          data: {
+            title: newChannelTitle,
+            description: newChannelDescription,
+            keywords: newKeywordsString,
+          },
+        });
+        results.push({ scope: "channel", id: channel.id, title: newChannelTitle, status: "applied" });
+      } catch (err) {
+        results.push({
+          scope: "channel",
+          id: channel.id,
+          title: newChannelTitle,
+          status: "failed",
+          error: err instanceof Error ? err.message : "YouTube update failed",
+        });
+      }
+    }
+
+    // 2. Flagged videos
+    const aiFixMap = new Map((fixes?.videos ?? []).map((v) => [v.videoId, v]));
+    for (const a of flagged) {
+      const db = videoMap.get(a.videoId);
+      if (!db) continue;
+      const aiFix = aiFixMap.get(db.id);
+
+      let title = aiFix ? cleanTitle(aiFix.title) : cleanTitle(db.title);
+      if (!title) title = db.title;
+      const description = aiFix ? cleanDescription(aiFix.description) : cleanDescription(db.description ?? "");
+      const rawTags = aiFix ? aiFix.tags : db.tags;
+      const tags = Array.from(
+        new Set((rawTags ?? []).map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 30)),
+      ).slice(0, 15);
+
+      const titleChanged = title !== db.title;
+      const descChanged = description !== (db.description ?? "");
+      const tagsChanged = JSON.stringify(tags) !== JSON.stringify(db.tags);
+
+      if (!titleChanged && !descChanged && !tagsChanged) {
+        results.push({ scope: "video", id: db.id, title: db.title, status: "unchanged" });
+        continue;
+      }
+
+      const before = { title: db.title, description: db.description, tags: db.tags };
+      const after = { title, description, tags };
+      const history = await prisma.optimizationHistory.create({
+        data: {
+          userId: req.user!.id,
+          videoId: db.id,
+          operation: "audit_apply_all",
+          beforeValue: before as object,
+          afterValue: after as object,
+          status: "pending",
+        },
+      });
+
+      try {
+        await updateVideoMetadata(channel.connectionId, db.youtubeId, {
+          ...(titleChanged ? { title } : {}),
+          ...(descChanged ? { description } : {}),
+          ...(tagsChanged ? { tags } : {}),
+        });
+        await prisma.$transaction([
+          prisma.optimizationHistory.update({
+            where: { id: history.id },
+            data: { status: "success", youtubeResponse: { ok: true } },
+          }),
+          prisma.youTubeVideo.update({
+            where: { id: db.id },
+            data: {
+              ...(titleChanged ? { title } : {}),
+              ...(descChanged ? { description } : {}),
+              ...(tagsChanged ? { tags } : {}),
+              optimizationStatus: "optimized",
+            },
+          }),
+        ]);
+        results.push({ scope: "video", id: db.id, title, status: "applied" });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "YouTube update failed";
+        await prisma.optimizationHistory.update({
+          where: { id: history.id },
+          data: { status: "failed", error: message },
+        });
+        results.push({ scope: "video", id: db.id, title: db.title, status: "failed", error: message });
+      }
+    }
+
+    const applied = results.filter((r) => r.status === "applied");
+    const failed = results.filter((r) => r.status === "failed");
+    const unchanged = results.filter((r) => r.status === "unchanged");
+
+    await audit("channel.audit_apply_all", {
+      userId: req.user!.id,
+      metadata: {
+        channelId: channel.id,
+        usedAi,
+        applied: applied.length,
+        failed: failed.length,
+        unchanged: unchanged.length,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      ok: true,
+      usedAi,
+      aiError,
+      applied,
+      failed,
+      unchanged,
+      summary: {
+        appliedCount: applied.length,
+        failedCount: failed.length,
+        unchangedCount: unchanged.length,
+        channelUpdated: applied.some((r) => r.scope === "channel"),
+        videosUpdated: applied.filter((r) => r.scope === "video").length,
+      },
+    });
   }),
 );
 

@@ -330,6 +330,50 @@ export function computeDescriptionScore(
   };
 }
 
+/** Cleans invisible characters, spam formatting and duplicate lines from text. */
+export function cleanText(
+  input: string | null | undefined,
+  opts: { maxEmoji?: number } = {},
+): string {
+  let text = (input ?? "")
+    .normalize("NFKC")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFFFD]/g, "");
+  text = text.replace(/([!?$*#])\1{2,}/g, "$1");
+
+  let emojiCount = 0;
+  const maxEmoji = opts.maxEmoji ?? 3;
+  text = text.replace(/\p{Extended_Pictographic}/gu, (m) => {
+    emojiCount++;
+    return emojiCount <= maxEmoji ? m : "";
+  });
+
+  const words = text.split(/\s+/);
+  const capsWords = words.filter((w) => w.length >= 4 && /^[A-Z0-9]+$/.test(w));
+  if (capsWords.length >= 3 && capsWords.length / Math.max(1, words.length) > 0.3) {
+    text = words
+      .map((w) => (w.length >= 4 && /^[A-Z]+$/.test(w) ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : w))
+      .join(" ");
+  }
+
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/).filter((line) => {
+    const key = line.trim().toLowerCase().replace(/\s+/g, " ");
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function cleanTitle(title: string | null | undefined): string {
+  return cleanText(title, { maxEmoji: 2 }).replace(/\s+/g, " ").trim().slice(0, 100).trim();
+}
+
+export function cleanDescription(desc: string | null | undefined): string {
+  return cleanText(desc, { maxEmoji: 3 }).slice(0, 5000).trim();
+}
+
 export interface AuditVideoInput {
   id: string;
   youtubeId: string;

@@ -371,12 +371,29 @@ const reportSchema = z.object({
 });
 
 const commentRepliesSchema = z.object({
-  sentiment: z.enum(["positive", "neutral", "negative", "question", "spam"]),
+  sentiment: z.string(),
   replies: z.array(
     z.object({
       text: z.string(),
-      tone: z.enum(["friendly", "professional", "witty", "helpful", "concise"]),
+      tone: z.string(),
       rationale: z.string(),
+    }),
+  ),
+});
+
+const auditFixesSchema = z.object({
+  channel: z.object({
+    title: z.string(),
+    description: z.string(),
+    keywords: z.array(z.string()),
+  }),
+  videos: z.array(
+    z.object({
+      videoId: z.string(),
+      title: z.string(),
+      description: z.string(),
+      tags: z.array(z.string()),
+      changesSummary: z.array(z.string()),
     }),
   ),
 });
@@ -801,6 +818,49 @@ export const ai = {
       temperature: 0.7,
       maxTokens: 900,
       credits: 1,
+    });
+  },
+
+  async generateAuditFixes(
+    userId: string,
+    ctx: ChannelContext,
+    input: {
+      channelAudit: Record<string, unknown>;
+      videos: Array<{
+        videoId: string;
+        title: string;
+        description: string;
+        tags: string[];
+        score: number;
+        issues: string[];
+      }>;
+    },
+  ) {
+    return runStructured({
+      feature: "generateAuditFixes",
+      userId,
+      schema: auditFixesSchema,
+      schemaName: "audit_fixes",
+      system: SYSTEM_BASE,
+      prompt:
+        "Apply these YouTube audit fixes. Return improved channel branding and a corrected entry for EVERY provided videoId.\n" +
+        "Rules:\n" +
+        "- Keep the same meaning and facts; do not invent claims, numbers or links.\n" +
+        "- Fix unusual characters, ALL CAPS, excessive emoji/symbols, keyword stuffing and duplicate/copy-pasted text.\n" +
+        "- Title: clear, accurate, keyword-rich, <= 100 characters (aim 30-70), no misleading clickbait.\n" +
+        "- Description: 400-1800 characters, natural keyword usage in the first lines, short paragraphs, clear CTA, 1-3 hashtags. Preserve chapter timestamps if present. Avoid spam and repeated lines.\n" +
+        "- Tags: 5-15 relevant tags, each <= 30 characters, no duplicates.\n" +
+        "- Channel description: 250-1000 characters describing the channel's audience and topics; keywords: 5-15 short phrases.\n" +
+        "- Every video returned must use the exact videoId from the input.\n\n" +
+        "CHANNEL:\n" +
+        compactChannel(ctx) +
+        "\n\nAUDIT:\n" +
+        JSON.stringify(input.channelAudit) +
+        "\n\nVIDEOS TO FIX:\n" +
+        JSON.stringify(input.videos),
+      temperature: 0.4,
+      maxTokens: 4000,
+      credits: 2,
     });
   },
 

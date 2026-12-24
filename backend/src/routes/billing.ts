@@ -101,6 +101,7 @@ router.get(
     res.json({
       subscription: sub,
       plan,
+      unlimited: req.user!.role === "ADMIN",
       credits: {
         monthly,
         purchased: sub.purchasedCredits,

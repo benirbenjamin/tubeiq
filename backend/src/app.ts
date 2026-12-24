@@ -125,7 +125,8 @@ export function createApp() {
     next();
   });
 
-  app.use("/api", apiLimiter, csrfGuard, loadSession);
+  // Load the session before rate limiting so admins can be exempted from limits.
+  app.use("/api", csrfGuard, loadSession, apiLimiter);
 
   app.use("/api/auth", authRoutes);
   app.use("/api/youtube", youtubeRoutes);

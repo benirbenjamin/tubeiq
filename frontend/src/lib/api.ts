@@ -40,20 +40,39 @@ export function apiErrorMessage(err: unknown): string {
       }
     }
 
-    if (typeof data === "string" && data.trim() && !data.trim().startsWith("<")) {
+    const status = err.response?.status;
+    if (
+      typeof data === "string" &&
+      data.trim() &&
+      !data.trim().startsWith("<") &&
+      !/^(service unavailable|bad gateway|gateway timeout|internal server error|an error occurred)/i.test(data.trim())
+    ) {
       return data.slice(0, 300);
     }
-    if (err.response?.status === 404) {
+    if (status === 404) {
       return "API endpoint not found. The backend function may not be deployed correctly.";
     }
-    if (err.response?.status === 401) return "Please sign in to continue.";
-    return err.message;
+    if (status === 401) return "Please sign in to continue.";
+    if (status === 403) return "You do not have permission to do that, or your YouTube connection needs to be reconnected.";
+    if (status === 429) return "Too many requests right now. Please wait a moment and try again.";
+    if (status === 503) return "The service is temporarily unavailable. Please try again in a moment.";
+    if (status === 502 || status === 504) {
+      return "The server took too long to respond. Please try again in a moment.";
+    }
+    if (status && status >= 500) return "Something went wrong on our side. Please try again in a moment.";
+    if (err.code === "ECONNABORTED") return "The request timed out. Please try again.";
+    if (err.code === "ERR_NETWORK" || !err.response) {
+      return "Network error. Check your internet connection and try again.";
+    }
+    return "Something went wrong. Please try again.";
   }
   return err instanceof Error ? err.message : "Something went wrong";
 }
 
 /** Starts the Google OAuth flow by fetching the consent URL and navigating. */
-export async function startYouTubeOAuth() {
-  const { data } = await api.get<{ url: string }>("/youtube/oauth/start");
+export async function startYouTubeOAuth(options: { reconnect?: boolean } = {}) {
+  const { data } = await api.get<{ url: string }>("/youtube/oauth/start", {
+    params: options.reconnect ? { reconnect: 1 } : undefined,
+  });
   window.location.href = data.url;
 }

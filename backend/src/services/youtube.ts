@@ -7,6 +7,8 @@ import { logger } from "../lib/logger.js";
 
 export const YOUTUBE_SCOPES = [
   "https://www.googleapis.com/auth/youtube",
+  // Required by the Data API for reading/replying to comments.
+  "https://www.googleapis.com/auth/youtube.force-ssl",
   "https://www.googleapis.com/auth/yt-analytics.readonly",
   "openid",
   "email",
@@ -518,11 +520,61 @@ export interface YouTubeComment {
   }>;
 }
 
+export function describeYouTubeError(err: unknown) {
+  const e = err as {
+    errors?: Array<{ reason?: string; message?: string }>;
+    response?: {
+      status?: number;
+      data?: {
+        error?: {
+          message?: string;
+          status?: string;
+          errors?: Array<{ reason?: string; message?: string }>;
+        };
+      };
+    };
+    code?: number;
+    message?: string;
+  };
+  const apiErr = e.response?.data?.error;
+  const reason = e.errors?.[0]?.reason ?? apiErr?.errors?.[0]?.reason ?? apiErr?.status;
+  const message =
+    apiErr?.message ?? e.errors?.[0]?.message ?? e.message ?? "YouTube request failed";
+  const status = e.response?.status ?? e.code;
+  return { reason, message, status };
+}
+
 export async function fetchVideoComments(
   connectionId: string,
   videoYoutubeId: string,
   options: { maxResults?: number; pageToken?: string; order?: "time" | "relevance" } = {},
-): Promise<{ comments: YouTubeComment[]; nextPageToken?: string; disabled?: boolean }> {
+): Promise<{
+  comments: YouTubeComment[];
+  nextPageToken?: string;
+  disabled?: boolean;
+  requiresReconnect?: boolean;
+  error?: string;
+}> {
+  const connection = await prisma.youTubeConnection.findUnique({
+    where: { id: connectionId },
+    select: { scope: true, revoked: true },
+  });
+  if (!connection || connection.revoked) {
+    return {
+      comments: [],
+      requiresReconnect: true,
+      error: "Your YouTube connection is missing or revoked. Reconnect your channel in Connected Channels.",
+    };
+  }
+  if (connection.scope && !connection.scope.includes("youtube.force-ssl")) {
+    return {
+      comments: [],
+      requiresReconnect: true,
+      error:
+        "YouTube needs refreshed permissions to read comments. Click Reconnect in Connected Channels, then try again.",
+    };
+  }
+
   const auth = await getAuthedClient(connectionId);
   const youtube = google.youtube({ version: "v3", auth });
   try {
@@ -559,12 +611,32 @@ export async function fetchVideoComments(
 
     return { comments, nextPageToken: data.nextPageToken ?? undefined };
   } catch (err) {
-    const errors = (err as { errors?: Array<{ reason?: string }> }).errors;
-    const reason = errors?.[0]?.reason;
+    const info = describeYouTubeError(err);
+    const reason = info.reason ?? "";
     if (reason === "commentsDisabled" || reason === "forbidden") {
       return { comments: [], disabled: true };
     }
-    throw err;
+    if (
+      reason === "insufficientPermissions" ||
+      reason === "unauthorized" ||
+      reason === "authError" ||
+      info.status === 401 ||
+      (info.status === 403 && reason !== "quotaExceeded" && reason !== "dailyLimitExceeded" && reason !== "rateLimitExceeded")
+    ) {
+      return {
+        comments: [],
+        requiresReconnect: true,
+        error:
+          "YouTube needs refreshed permissions to read comments. Reconnect your channel in Connected Channels, then try again.",
+      };
+    }
+    if (reason === "quotaExceeded" || reason === "dailyLimitExceeded" || reason === "rateLimitExceeded" || info.status === 429) {
+      return {
+        comments: [],
+        error: "YouTube API quota reached for now. Please try again later.",
+      };
+    }
+    throw new Error(info.message);
   }
 }
 

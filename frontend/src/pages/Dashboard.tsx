@@ -25,6 +25,7 @@ interface Summary {
 interface SubscriptionInfo {
   credits: { used: number; total: number; remaining: number };
   subscription: { tier: string };
+  unlimited?: boolean;
 }
 
 interface ActivityItem {
@@ -173,10 +174,16 @@ export default function Dashboard() {
               <Badge variant="purple">{sub?.subscription.tier ?? "FREE"}</Badge>
             </div>
             <p className="mt-3 text-2xl font-bold text-white">
-              {sub?.credits.remaining ?? 0}
-              <span className="text-sm font-normal text-muted-foreground"> / {sub?.credits.total ?? 0}</span>
+              {sub?.unlimited ? "Unlimited" : sub?.credits.remaining ?? 0}
+              {!sub?.unlimited && (
+                <span className="text-sm font-normal text-muted-foreground"> / {sub?.credits.total ?? 0}</span>
+              )}
             </p>
-            <Progress value={sub ? (sub.credits.used / Math.max(1, sub.credits.total)) * 100 : 0} className="mt-3" />
+            {sub?.unlimited ? (
+              <p className="mt-3 text-xs text-emerald-300">Admin account: unlimited AI usage.</p>
+            ) : (
+              <Progress value={sub ? (sub.credits.used / Math.max(1, sub.credits.total)) * 100 : 0} className="mt-3" />
+            )}
             <Link to="/subscription" className="mt-3 inline-flex items-center gap-1 text-xs text-primary hover:underline">
               <Zap size={12} /> Upgrade plan
             </Link>

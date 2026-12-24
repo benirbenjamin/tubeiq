@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { MessageSquare, RefreshCw, Send, Sparkles, ThumbsUp } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
@@ -39,6 +40,8 @@ export function CommentsPanel({ videoId, videoTitle }: { videoId: string; videoT
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [disabled, setDisabled] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [requiresReconnect, setRequiresReconnect] = useState(false);
   const [tone, setTone] = useState<(typeof TONES)[number]>("friendly");
   const [suggestions, setSuggestions] = useState<Record<string, ReplySuggestion[]>>({});
   const [sentiment, setSentiment] = useState<Record<string, string>>({});
@@ -49,15 +52,26 @@ export function CommentsPanel({ videoId, videoTitle }: { videoId: string; videoT
   const load = useCallback(async () => {
     if (!videoId) return;
     setLoading(true);
+    setLoadError(null);
+    setRequiresReconnect(false);
     try {
-      const { data } = await api.get<{ comments: CommentItem[]; disabled?: boolean }>(
-        `/videos/${videoId}/comments`,
-        { params: { maxResults: 50, order: "time" } },
-      );
-      setComments(data.comments);
+      const { data } = await api.get<{
+        comments: CommentItem[];
+        disabled?: boolean;
+        error?: string;
+        requiresReconnect?: boolean;
+      }>(`/videos/${videoId}/comments`, { params: { maxResults: 50, order: "time" } });
+      setComments(data.comments ?? []);
       setDisabled(Boolean(data.disabled));
+      if (data.error) {
+        setLoadError(data.error);
+        setRequiresReconnect(Boolean(data.requiresReconnect));
+        toast.warning(data.error);
+      }
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      const message = apiErrorMessage(err);
+      setLoadError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
@@ -68,6 +82,7 @@ export function CommentsPanel({ videoId, videoTitle }: { videoId: string; videoT
     setSuggestions({});
     setSentiment({});
     setReplyText({});
+    setLoadError(null);
     void load();
   }, [load]);
 
@@ -118,6 +133,19 @@ export function CommentsPanel({ videoId, videoTitle }: { videoId: string; videoT
     return (
       <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
         <RefreshCw size={14} className="animate-spin" /> Loading comments from YouTube…
+      </div>
+    );
+  }
+
+  if (loadError && comments.length === 0) {
+    return (
+      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+        <p>{loadError}</p>
+        {requiresReconnect && (
+          <Link to="/channels" className="mt-3 inline-flex">
+            <Button size="sm" variant="gradient">Reconnect YouTube channel</Button>
+          </Link>
+        )}
       </div>
     );
   }

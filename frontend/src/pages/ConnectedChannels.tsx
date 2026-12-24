@@ -60,6 +60,16 @@ export default function ConnectedChannels() {
     }
   }
 
+  async function reconnect() {
+    setBusy(true);
+    try {
+      await startYouTubeOAuth({ reconnect: true });
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+      setBusy(false);
+    }
+  }
+
   async function disconnect(id: string) {
     if (!confirm("Disconnect this Google account and revoke access? Channel data will be removed.")) return;
     setBusy(true);
@@ -116,7 +126,10 @@ export default function ConnectedChannels() {
                 <p className="font-medium text-white">{c.email ?? "Google account"}</p>
                 <Badge variant={c.revoked ? "danger" : "success"}>{c.revoked ? "revoked" : "active"}</Badge>
                 <span className="text-xs text-muted-foreground">Connected {formatDate(c.createdAt)}</span>
-                <Button size="sm" variant="ghost" className="ml-auto text-red-300" onClick={() => disconnect(c.id)}>
+                <Button size="sm" variant="outline" className="ml-auto" loading={busy} onClick={() => void reconnect()}>
+                  <RefreshCw size={14} /> Reconnect
+                </Button>
+                <Button size="sm" variant="ghost" className="text-red-300" onClick={() => disconnect(c.id)}>
                   <Trash2 size={14} /> Disconnect
                 </Button>
               </div>

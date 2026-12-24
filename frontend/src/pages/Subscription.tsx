@@ -43,6 +43,7 @@ interface SubInfo {
     currentPeriodEnd?: string | null;
   };
   plan: Plan | null;
+  unlimited?: boolean;
   credits: { monthly: number; purchased: number; used: number; total: number; remaining: number };
   orders: Order[];
 }
@@ -188,18 +189,24 @@ export default function Subscription() {
               <CardTitle>Current plan</CardTitle>
               <CardDescription className="mt-1">
                 <Badge variant="purple" className="mr-2">{currentTier}</Badge>
-                {info.credits.remaining} credits remaining
+                {info.unlimited ? "Unlimited AI usage (admin)" : `${info.credits.remaining} credits remaining`}
               </CardDescription>
             </div>
             <div className="w-full max-w-xs">
-              <div className="mb-1 flex justify-between text-xs text-muted-foreground">
-                <span>{info.credits.used} used</span>
-                <span>{info.credits.total} total</span>
-              </div>
-              <Progress value={(info.credits.used / Math.max(1, info.credits.total)) * 100} />
-              <p className="mt-2 text-xs text-muted-foreground">
-                Monthly allowance: {info.credits.monthly} · Purchased credits: {info.credits.purchased}
-              </p>
+              {info.unlimited ? (
+                <p className="text-sm font-semibold text-emerald-300">Admin account — unlimited AI credits and no AI rate limits.</p>
+              ) : (
+                <>
+                  <div className="mb-1 flex justify-between text-xs text-muted-foreground">
+                    <span>{info.credits.used} used</span>
+                    <span>{info.credits.total} total</span>
+                  </div>
+                  <Progress value={(info.credits.used / Math.max(1, info.credits.total)) * 100} />
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    Monthly allowance: {info.credits.monthly} · Purchased credits: {info.credits.purchased}
+                  </p>
+                </>
+              )}
             </div>
           </div>
         </Card>

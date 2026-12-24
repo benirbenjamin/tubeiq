@@ -1,8 +1,12 @@
 import rateLimit from "express-rate-limit";
+import type { Request } from "express";
+
+const isAdminRequest = (req: Request) => req.user?.role === "ADMIN";
 
 const common = {
   standardHeaders: "draft-7" as const,
   legacyHeaders: false,
+  skip: isAdminRequest,
 };
 
 export const apiLimiter = rateLimit({
@@ -15,7 +19,8 @@ export const apiLimiter = rateLimit({
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
-  ...common,
+  standardHeaders: "draft-7" as const,
+  legacyHeaders: false,
   message: { error: "Too many authentication attempts. Try again later." },
 });
 

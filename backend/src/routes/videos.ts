@@ -11,6 +11,7 @@ import {
   deleteVideo,
   fetchVideoComments,
   replyToComment,
+  describeYouTubeError,
 } from "../services/youtube.js";
 import { computeDescriptionScore } from "../services/contentAudit.js";
 import { aiLimiter } from "../middleware/rateLimit.js";
@@ -492,6 +493,20 @@ router.post(
     });
     if (!video) throw new HttpError(404, "Video not found");
 
+    const connection = await prisma.youTubeConnection.findUnique({
+      where: { id: video.channel.connectionId },
+      select: { scope: true, revoked: true },
+    });
+    if (!connection || connection.revoked) {
+      throw new HttpError(422, "Your YouTube connection is missing or revoked. Reconnect your channel first.");
+    }
+    if (connection.scope && !connection.scope.includes("youtube.force-ssl")) {
+      throw new HttpError(
+        403,
+        "YouTube needs refreshed permissions to reply to comments. Click Reconnect in Connected Channels, then try again.",
+      );
+    }
+
     try {
       const reply = await replyToComment(
         video.channel.connectionId,
@@ -505,8 +520,23 @@ router.post(
       });
       res.json({ ok: true, reply });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "YouTube rejected the reply";
-      throw new HttpError(502, `YouTube rejected the reply: ${message}`);
+      const info = describeYouTubeError(err);
+      const reason = info.reason ?? "";
+      if (
+        reason === "insufficientPermissions" ||
+        reason === "unauthorized" ||
+        info.status === 401 ||
+        (info.status === 403 && reason !== "quotaExceeded" && reason !== "dailyLimitExceeded" && reason !== "rateLimitExceeded")
+      ) {
+        throw new HttpError(
+          403,
+          "YouTube needs refreshed permissions to reply to comments. Reconnect your channel in Connected Channels, then try again.",
+        );
+      }
+      if (reason === "quotaExceeded" || reason === "dailyLimitExceeded" || reason === "rateLimitExceeded" || info.status === 429) {
+        throw new HttpError(429, "YouTube API quota reached for now. Please try again later.");
+      }
+      throw new HttpError(502, `YouTube rejected the reply: ${info.message}`);
     }
   }),
 );

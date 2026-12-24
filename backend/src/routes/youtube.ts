@@ -55,13 +55,15 @@ router.get(
   requireAuth,
   requireVerified,
   asyncHandler(async (req, res) => {
-    // Enforce the plan's channel limit.
+    // Enforce the plan's channel limit, except when reconnecting an existing
+    // Google connection to refresh permissions/scopes.
+    const reconnect = req.query.reconnect === "1" || req.query.reconnect === "true";
     const sub = await ensureSubscription(req.user!.id);
     const plan = await prisma.subscriptionPlan.findUnique({ where: { tier: sub.tier } });
     const maxChannels =
       plan?.maxChannels ?? (sub.tier === "BUSINESS" ? 10 : sub.tier === "PRO" ? 3 : 1);
     const owned = await prisma.youTubeChannel.count({ where: { userId: req.user!.id } });
-    if (owned >= maxChannels) {
+    if (!reconnect && owned >= maxChannels) {
       throw new HttpError(
         403,
         `Your ${sub.tier} plan allows up to ${maxChannels} channel(s). Upgrade to connect more.`,

@@ -3,6 +3,12 @@ import { HttpError } from "../middleware/error.js";
 
 const DEFAULT_CREDITS: Record<string, number> = { FREE: 15, PRO: 80, BUSINESS: 240 };
 
+/** Admins get unlimited AI usage: no credit checks or credit deductions. */
+export async function isAdminUser(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+  return user?.role === "ADMIN";
+}
+
 export async function ensureSubscription(userId: string) {
   let sub = await prisma.subscription.findUnique({ where: { userId } });
   if (!sub) {
@@ -37,8 +43,9 @@ export async function remainingCredits(userId: string) {
   return Math.max(0, total - sub.aiCreditsUsed);
 }
 
-/** Throws 402 when the user is out of credits. */
+/** Throws 402 when the user is out of credits. Admins are unlimited. */
 export async function assertCredits(userId: string, cost = 1) {
+  if (await isAdminUser(userId)) return Number.MAX_SAFE_INTEGER;
   const remaining = await remainingCredits(userId);
   if (remaining < cost) {
     throw new HttpError(402, "AI credits exhausted. Buy more credits or upgrade your plan.", {
@@ -50,6 +57,7 @@ export async function assertCredits(userId: string, cost = 1) {
 }
 
 export async function consumeCredits(userId: string, cost = 1) {
+  if (await isAdminUser(userId)) return;
   await ensureSubscription(userId);
   await prisma.subscription.update({
     where: { userId },

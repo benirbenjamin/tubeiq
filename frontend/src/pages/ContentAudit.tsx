@@ -112,6 +112,7 @@ export default function ContentAudit() {
   const [ai, setAi] = useState<AiAudit | null>(null);
   const [fetching, setFetching] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  const [applyBusy, setApplyBusy] = useState(false);
 
   const load = useCallback(async () => {
     if (!activeId) return;
@@ -146,6 +147,49 @@ export default function ContentAudit() {
       toast.error(apiErrorMessage(err));
     } finally {
       setAiBusy(false);
+    }
+  }
+
+  async function applyAll() {
+    if (!activeId) return;
+    if (
+      !confirm(
+        "Apply ALL audited changes to YouTube?\n\nThis will update your channel title/description/keywords and rewrite up to 6 flagged videos (titles, descriptions and tags) using AI. You can review the history and roll back supported changes in the Optimization Center.",
+      )
+    ) {
+      return;
+    }
+    setApplyBusy(true);
+    try {
+      const { data } = await api.post<{
+        usedAi: boolean;
+        aiError?: string | null;
+        applied: Array<{ scope: string; id: string; title: string }>;
+        failed: Array<{ scope: string; id: string; title: string; error?: string }>;
+        unchanged: Array<{ scope: string; id: string; title: string }>;
+        summary: { appliedCount: number; failedCount: number; unchangedCount: number; channelUpdated: boolean; videosUpdated: number };
+      }>(`/channels/${activeId}/audit/apply-all`, { approved: true });
+
+      const s = data.summary;
+      if (data.failed.length > 0) {
+        toast.warning(
+          `Applied ${s.appliedCount} change${s.appliedCount === 1 ? "" : "s"} to YouTube, but ${s.failedCount} failed. Check the details and try again.`,
+        );
+      } else if (s.appliedCount > 0) {
+        toast.success(
+          `Applied ${s.appliedCount} change${s.appliedCount === 1 ? "" : "s"} to YouTube (${s.channelUpdated ? "channel branding updated" : ""}${s.channelUpdated && s.videosUpdated ? ", " : ""}${s.videosUpdated ? `${s.videosUpdated} video${s.videosUpdated === 1 ? "" : "s"} updated` : ""}).`,
+        );
+      } else {
+        toast.message("No changes needed — your channel already looks clean.");
+      }
+      if (!data.usedAi && data.aiError) {
+        toast.warning(`AI fixes were unavailable (${data.aiError}); safe text cleanup was applied instead.`);
+      }
+      await load();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setApplyBusy(false);
     }
   }
 
@@ -221,8 +265,11 @@ export default function ContentAudit() {
             <Button variant="gradient" loading={aiBusy} onClick={() => void runAiAudit()}>
               <Sparkles size={16} /> Run deep AI audit &amp; video boost strategy
             </Button>
+            <Button variant="outline" loading={applyBusy} onClick={() => void applyAll()}>
+              <CheckCircle2 size={16} /> Apply all audited changes
+            </Button>
             <span className="text-xs text-muted-foreground">
-              Uses AI credits. The deterministic scan above is free and always available.
+              Apply updates your channel branding and up to 6 flagged videos on YouTube after confirmation.
             </span>
           </div>
 
