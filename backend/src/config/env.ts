@@ -30,6 +30,16 @@ const schema = z.object({
   RESEND_API_KEY: z.string().optional(),
   EMAIL_FROM: z.string().optional(),
 
+  // BenixPay (optional env fallback; admin can also configure in the panel).
+  BENIXPAY_BASE_URL: z.string().optional(),
+  BENIXPAY_SECRET_KEY: z.string().optional(),
+  BENIXPAY_WEBHOOK_SECRET: z.string().optional(),
+  BENIXPAY_CURRENCY: z.string().optional(),
+  BENIXPAY_USD_RWF_RATE: z.coerce.number().optional(),
+  CREDITS_PER_USD: z.coerce.number().optional(),
+  MIN_CREDIT_PURCHASE_USD: z.coerce.number().optional(),
+  MAX_CREDIT_PURCHASE_USD: z.coerce.number().optional(),
+
   SESSION_SECRET: z.string().min(8),
   JWT_SECRET: z.string().min(8),
   ENCRYPTION_KEY: z.string().min(16),
@@ -75,8 +85,9 @@ export const env = {
   APP_URL: appUrl,
   FRONTEND_URL: data.FRONTEND_URL || appUrl,
   BACKEND_URL: backendUrl,
-  GOOGLE_REDIRECT_URI:
-    data.GOOGLE_REDIRECT_URI || `${backendUrl}/api/youtube/oauth/callback`,
+  // Optional. When unset, the OAuth redirect URI is derived per-request from
+  // the domain the user is visiting (falling back to BACKEND_URL).
+  GOOGLE_REDIRECT_URI: data.GOOGLE_REDIRECT_URI,
   // With a Resend key but no custom sender, fall back to Resend's test sender
   // so password reset / verification emails still work.
   EMAIL_FROM: data.EMAIL_FROM || (data.RESEND_API_KEY ? "TubeIQ <onboarding@resend.dev>" : undefined),

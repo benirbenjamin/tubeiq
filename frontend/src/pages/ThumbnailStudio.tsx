@@ -28,14 +28,34 @@ interface Generation {
 }
 
 export default function ThumbnailStudio() {
-  const { channels, activeId, loading } = useChannels();
+  const { channels, activeId, loading, syncChannel } = useChannels();
   const [videos, setVideos] = useState<VideoOption[]>([]);
   const [videoId, setVideoId] = useState("");
   const [concept, setConcept] = useState<Concept | null>(null);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [gen, setGen] = useState<Generation | null>(null);
   const [history, setHistory] = useState<Generation[]>([]);
+
+  async function loadVideos() {
+    if (!activeId) return;
+    try {
+      const { data } = await api.get("/videos", { params: { channelId: activeId, pageSize: 100 } });
+      setVideos(data.videos.map((v: VideoOption) => ({ id: v.id, title: v.title, thumbnailUrl: v.thumbnailUrl })));
+      if (data.videos[0]) setVideoId((prev) => prev || data.videos[0].id);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    }
+  }
+
+  async function manualSync() {
+    if (!activeId) return;
+    setSyncing(true);
+    await syncChannel(activeId);
+    setSyncing(false);
+    await loadVideos();
+  }
 
   async function loadHistory() {
     try {
@@ -45,17 +65,9 @@ export default function ThumbnailStudio() {
   }
 
   useEffect(() => {
-    if (!activeId) return;
-    (async () => {
-      try {
-        const { data } = await api.get("/videos", { params: { channelId: activeId, pageSize: 100 } });
-        setVideos(data.videos.map((v: VideoOption) => ({ id: v.id, title: v.title, thumbnailUrl: v.thumbnailUrl })));
-        if (data.videos[0]) setVideoId(data.videos[0].id);
-      } catch (err) {
-        toast.error(apiErrorMessage(err));
-      }
-    })();
+    void loadVideos();
     void loadHistory();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
   async function makeConcept() {
@@ -143,9 +155,24 @@ export default function ThumbnailStudio() {
         <Card>
           <CardTitle>1. Choose a video & concept</CardTitle>
           <div className="mt-3 space-y-3">
-            <Select value={videoId} onChange={(e) => setVideoId(e.target.value)}>
-              {videos.map((v) => <option key={v.id} value={v.id}>{v.title}</option>)}
-            </Select>
+            {videos.length === 0 ? (
+              <div className="rounded-lg border border-border bg-background/40 p-3 text-sm text-muted-foreground">
+                No videos loaded yet. Sync your channel to import them.
+                <Button
+                  size="sm"
+                  variant="gradient"
+                  className="mt-2"
+                  loading={syncing}
+                  onClick={manualSync}
+                >
+                  <RefreshCw size={14} /> Sync channel
+                </Button>
+              </div>
+            ) : (
+              <Select value={videoId} onChange={(e) => setVideoId(e.target.value)}>
+                {videos.map((v) => <option key={v.id} value={v.id}>{v.title}</option>)}
+              </Select>
+            )}
             <Button variant="outline" loading={busy} onClick={makeConcept} disabled={!videoId}>
               <Wand2 size={16} /> Generate concept
             </Button>

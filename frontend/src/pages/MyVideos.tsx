@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
-import { Search, Video as VideoIcon, Eye, ThumbsUp, MessageSquare } from "lucide-react";
+import { Search, Video as VideoIcon, Eye, ThumbsUp, MessageSquare, RefreshCw } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { useChannels } from "@/hooks/useChannels";
 import { ChannelSelector } from "@/components/ChannelSelector";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
 import { Badge, EmptyState, Spinner } from "@/components/ui/misc";
@@ -26,7 +27,7 @@ interface VideoRow {
 }
 
 export default function MyVideos() {
-  const { channels, activeId, setActiveId, loading } = useChannels();
+  const { channels, activeId, setActiveId, loading, active, syncChannel } = useChannels();
   const [videos, setVideos] = useState<VideoRow[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -34,26 +35,53 @@ export default function MyVideos() {
   const [status, setStatus] = useState("");
   const [sort, setSort] = useState("publishedAt");
   const [fetching, setFetching] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const autoSyncedRef = useRef(false);
   const pageSize = 20;
 
-  useEffect(() => {
+  const loadVideos = useCallback(async () => {
     if (!activeId) return;
     setFetching(true);
-    const t = setTimeout(async () => {
-      try {
-        const { data } = await api.get("/videos", {
-          params: { channelId: activeId, page, pageSize, q, status: status || undefined, sort },
-        });
-        setVideos(data.videos);
-        setTotal(data.total);
-      } catch (err) {
-        toast.error(apiErrorMessage(err));
-      } finally {
-        setFetching(false);
-      }
-    }, 250);
-    return () => clearTimeout(t);
+    try {
+      const { data } = await api.get("/videos", {
+        params: { channelId: activeId, page, pageSize, q, status: status || undefined, sort },
+      });
+      setVideos(data.videos);
+      setTotal(data.total);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setFetching(false);
+    }
   }, [activeId, page, q, status, sort]);
+
+  useEffect(() => {
+    const t = setTimeout(() => void loadVideos(), 250);
+    return () => clearTimeout(t);
+  }, [loadVideos]);
+
+  // First-time sync: if this channel has never synced and we have no videos,
+  // run the sync automatically once (the API awaits it on serverless).
+  useEffect(() => {
+    if (loading || fetching || !activeId || !active) return;
+    if (total === 0 && !active.lastSyncedAt && !autoSyncedRef.current) {
+      autoSyncedRef.current = true;
+      void (async () => {
+        setSyncing(true);
+        await syncChannel(activeId);
+        setSyncing(false);
+        await loadVideos();
+      })();
+    }
+  }, [loading, fetching, activeId, active, total, syncChannel, loadVideos]);
+
+  async function manualSync() {
+    if (!activeId) return;
+    setSyncing(true);
+    await syncChannel(activeId);
+    setSyncing(false);
+    await loadVideos();
+  }
 
   if (loading) return <Spinner />;
   if (!channels.length) {
@@ -67,9 +95,17 @@ export default function MyVideos() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-white">My Videos</h1>
-          <p className="mt-1 text-sm text-muted-foreground">{total.toLocaleString()} videos in this channel</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {total.toLocaleString()} videos in this channel
+            {active?.lastSyncedAt ? ` · synced ${formatDate(active.lastSyncedAt)}` : ""}
+          </p>
         </div>
-        <ChannelSelector channels={channels} activeId={activeId} onChange={(id) => { setActiveId(id); setPage(1); }} />
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" loading={syncing} onClick={manualSync}>
+            <RefreshCw size={14} /> Sync channel
+          </Button>
+          <ChannelSelector channels={channels} activeId={activeId} onChange={(id) => { setActiveId(id); setPage(1); autoSyncedRef.current = false; }} />
+        </div>
       </div>
 
       <Card className="p-4">
@@ -92,10 +128,23 @@ export default function MyVideos() {
         </div>
       </Card>
 
-      {fetching ? (
+      {fetching || syncing ? (
         <Spinner />
       ) : videos.length === 0 ? (
-        <EmptyState icon={<VideoIcon size={36} />} title="No videos found" description="Try changing filters or sync the channel." />
+        <EmptyState
+          icon={<VideoIcon size={36} />}
+          title={active && !active.lastSyncedAt ? "Channel not synced yet" : "No videos found"}
+          description={
+            active && !active.lastSyncedAt
+              ? "Click Sync channel to import your videos from YouTube."
+              : "Try changing filters or sync the channel again."
+          }
+          action={
+            <Button variant="gradient" loading={syncing} onClick={manualSync}>
+              <RefreshCw size={16} /> Sync channel
+            </Button>
+          }
+        />
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {videos.map((v) => (

@@ -11,6 +11,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { StatCard, ScoreRing } from "@/components/ui/score";
 import { Badge, EmptyState, Progress, Spinner } from "@/components/ui/misc";
 import { formatNumber, formatDate, cn } from "@/lib/utils";
+import { SupportTicketForm } from "@/components/SupportTicketForm";
 
 interface Summary {
   channels: number;
@@ -208,6 +209,20 @@ export default function Dashboard() {
           </div>
         </Card>
       </div>
+
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle>Support</CardTitle>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Submit a request and our team will reply here.
+            </p>
+          </div>
+        </div>
+        <div className="mt-4">
+          <SupportTicketForm showHistory />
+        </div>
+      </Card>
     </div>
   );
 }

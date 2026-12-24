@@ -60,8 +60,9 @@ export function useChannels() {
     async (id: string) => {
       try {
         const { data } = await api.post(`/channels/${id}/sync`);
-        toast.success(data.background ? "Sync started in the background" : "Sync started");
-        setTimeout(() => void refresh(), 2500);
+        toast.success(data.background ? "Sync started in the background" : "Channel synced");
+        await refresh();
+        if (data.background) setTimeout(() => void refresh(), 4000);
       } catch (err) {
         toast.error(apiErrorMessage(err));
       }

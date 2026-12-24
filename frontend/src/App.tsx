@@ -5,6 +5,9 @@ import { AppShell } from "@/components/layout/AppShell";
 import { ProtectedRoute, AdminRoute } from "@/components/layout/ProtectedRoute";
 
 import Landing from "@/pages/Landing";
+import About from "@/pages/About";
+import Terms from "@/pages/Terms";
+import Disclaimer from "@/pages/Disclaimer";
 import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import VerifyEmail from "@/pages/VerifyEmail";
@@ -39,6 +42,9 @@ export default function App() {
   return (
     <Routes>
       <Route path="/welcome" element={<Landing />} />
+      <Route path="/about" element={<About />} />
+      <Route path="/terms" element={<Terms />} />
+      <Route path="/disclaimer" element={<Disclaimer />} />
       <Route path="/login" element={<Login />} />
       <Route path="/register" element={<Register />} />
       <Route path="/verify" element={<VerifyEmail />} />

@@ -40,7 +40,15 @@ export function createApp() {
       credentials: true,
     }),
   );
-  app.use(express.json({ limit: "12mb" }));
+  app.use(
+    express.json({
+      limit: "12mb",
+      // Keep the raw body for HMAC verification of payment webhooks.
+      verify: (req, _res, buf) => {
+        (req as unknown as { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
   app.use(cookieParser());
 
   // Some serverless platforms invoke the function without the `/api` prefix.

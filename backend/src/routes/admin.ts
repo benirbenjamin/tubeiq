@@ -5,6 +5,7 @@ import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAdmin } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { getQueueCounts } from "../workers/queues.js";
+import { getAdminPaymentConfig, savePaymentConfig } from "../services/payments.js";
 
 const router = Router();
 router.use(requireAdmin);
@@ -45,7 +46,12 @@ router.get(
     const page = Math.max(1, Number(req.query.page ?? 1));
     const pageSize = 25;
     const where = q
-      ? { OR: [{ email: { contains: q, mode: "insensitive" as const } }, { fullName: { contains: q, mode: "insensitive" as const } }] }
+      ? {
+          OR: [
+            { email: { contains: q, mode: "insensitive" as const } },
+            { fullName: { contains: q, mode: "insensitive" as const } },
+          ],
+        }
       : {};
     const [total, users] = await Promise.all([
       prisma.user.count({ where }),
@@ -63,7 +69,7 @@ router.get(
           emailVerified: true,
           createdAt: true,
           lastLoginAt: true,
-          subscription: { select: { tier: true, aiCreditsUsed: true } },
+          subscription: { select: { tier: true, aiCreditsUsed: true, purchasedCredits: true } },
           _count: { select: { connections: true } },
         },
       }),
@@ -74,11 +80,19 @@ router.get(
 
 router.patch(
   "/users/:id",
-  validate(z.object({ status: z.enum(["active", "suspended"]).optional(), role: z.enum(["USER", "ADMIN"]).optional() })),
+  validate(
+    z.object({
+      status: z.enum(["active", "suspended"]).optional(),
+      role: z.enum(["USER", "ADMIN"]).optional(),
+    }),
+  ),
   asyncHandler(async (req, res) => {
     const user = await prisma.user.update({
       where: { id: req.params.id },
-      data: { ...(req.body.status ? { status: req.body.status } : {}), ...(req.body.role ? { role: req.body.role } : {}) },
+      data: {
+        ...(req.body.status ? { status: req.body.status } : {}),
+        ...(req.body.role ? { role: req.body.role } : {}),
+      },
     });
     res.json({ ok: true, user: { id: user.id, status: user.status, role: user.role } });
   }),
@@ -190,7 +204,12 @@ router.get(
 
 router.patch(
   "/tickets/:id",
-  validate(z.object({ status: z.enum(["open", "pending", "closed"]).optional(), adminReply: z.string().optional() })),
+  validate(
+    z.object({
+      status: z.enum(["open", "pending", "closed"]).optional(),
+      adminReply: z.string().optional(),
+    }),
+  ),
   asyncHandler(async (req, res) => {
     const ticket = await prisma.supportTicket.update({ where: { id: req.params.id }, data: req.body });
     res.json({ ticket });
@@ -221,6 +240,36 @@ router.delete(
       throw new HttpError(404, "Announcement not found");
     });
     res.json({ ok: true });
+  }),
+);
+
+router.get(
+  "/payment-settings",
+  asyncHandler(async (_req, res) => {
+    res.json({ settings: await getAdminPaymentConfig() });
+  }),
+);
+
+router.put(
+  "/payment-settings",
+  validate(
+    z.object({
+      baseUrl: z.string().url().optional(),
+      secretKey: z.string().optional(),
+      webhookSecret: z.string().optional(),
+      clearSecretKey: z.boolean().optional(),
+      clearWebhookSecret: z.boolean().optional(),
+      currency: z.string().length(3).optional(),
+      usdToRwfRate: z.number().positive().optional(),
+      creditsPerUsd: z.number().min(1).max(25).optional(),
+      minCreditPurchaseUsd: z.number().min(0.5).max(100).optional(),
+      maxCreditPurchaseUsd: z.number().min(1).max(10000).optional(),
+      enabled: z.boolean().optional(),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const settings = await savePaymentConfig(req.body);
+    res.json({ settings });
   }),
 );
 

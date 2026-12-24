@@ -13,19 +13,27 @@ export const YOUTUBE_SCOPES = [
   "profile",
 ];
 
-export function createOAuthClient(): OAuth2Client {
-  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REDIRECT_URI) {
+function resolveRedirectUri(redirectUri?: string) {
+  return (
+    redirectUri ||
+    env.GOOGLE_REDIRECT_URI ||
+    `${env.BACKEND_URL}/api/youtube/oauth/callback`
+  );
+}
+
+export function createOAuthClient(redirectUri?: string): OAuth2Client {
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
     throw new Error("Google OAuth is not configured");
   }
   return new google.auth.OAuth2(
     env.GOOGLE_CLIENT_ID,
     env.GOOGLE_CLIENT_SECRET,
-    env.GOOGLE_REDIRECT_URI,
+    resolveRedirectUri(redirectUri),
   );
 }
 
-export function getAuthUrl(state: string) {
-  const client = createOAuthClient();
+export function getAuthUrl(state: string, redirectUri?: string) {
+  const client = createOAuthClient(redirectUri);
   return client.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
@@ -42,8 +50,8 @@ export interface GoogleIdentity {
   picture?: string;
 }
 
-export async function exchangeCodeForTokens(code: string) {
-  const client = createOAuthClient();
+export async function exchangeCodeForTokens(code: string, redirectUri?: string) {
+  const client = createOAuthClient(redirectUri);
   const { tokens } = await client.getToken(code);
   client.setCredentials(tokens);
 

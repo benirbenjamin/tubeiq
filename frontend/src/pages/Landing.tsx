@@ -53,6 +53,11 @@ export default function Landing() {
       </section>
 
       <footer className="border-t border-border py-8 text-center text-sm text-muted-foreground">
+        <div className="mb-3 flex flex-wrap justify-center gap-4">
+          <Link to="/about" className="hover:text-white">About Us</Link>
+          <Link to="/terms" className="hover:text-white">Terms</Link>
+          <Link to="/disclaimer" className="hover:text-white">Disclaimer</Link>
+        </div>
         © {new Date().getFullYear()} TubeIQ. All rights reserved.
       </footer>
     </div>

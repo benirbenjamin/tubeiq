@@ -15,6 +15,12 @@ function startOfYear() {
   return d;
 }
 
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
 /** Full channel sync: metadata, all uploads, and analytics where available. */
 export async function syncChannel(channelId: string) {
   const channel = await prisma.youTubeChannel.findUnique({ where: { id: channelId } });
@@ -46,7 +52,7 @@ export async function syncChannel(channelId: string) {
           videoCount: snapshot.videoCount,
           keywords: snapshot.keywords,
           country: snapshot.country,
-          syncProgress: 20,
+          syncProgress: 15,
         },
       });
     }
@@ -55,89 +61,81 @@ export async function syncChannel(channelId: string) {
     const videoIds = uploadsPlaylistId
       ? await listUploadVideoIds(channel.connectionId, uploadsPlaylistId)
       : [];
-    await prisma.youTubeChannel.update({ where: { id: channelId }, data: { syncProgress: 35 } });
+    await prisma.youTubeChannel.update({ where: { id: channelId }, data: { syncProgress: 30 } });
 
-    // 3. Fetch details in batches and upsert
+    // 3. Fetch details in batches and upsert (batched DB writes for speed)
     const details = await fetchVideoDetails(channel.connectionId, videoIds);
-    let count = 0;
-    for (const v of details) {
-      await prisma.youTubeVideo.upsert({
-        where: { youtubeId: v.youtubeId },
-        update: {
-          title: v.title,
-          description: v.description,
-          thumbnailUrl: v.thumbnailUrl,
-          publishedAt: v.publishedAt,
-          durationSeconds: v.durationSeconds,
-          tags: v.tags,
-          categoryId: v.categoryId,
-          viewCount: BigInt(v.viewCount),
-          likeCount: BigInt(v.likeCount),
-          commentCount: BigInt(v.commentCount),
-        },
-        create: {
-          channelId,
-          youtubeId: v.youtubeId,
-          title: v.title,
-          description: v.description,
-          thumbnailUrl: v.thumbnailUrl,
-          publishedAt: v.publishedAt,
-          durationSeconds: v.durationSeconds,
-          tags: v.tags,
-          categoryId: v.categoryId,
-          viewCount: BigInt(v.viewCount),
-          likeCount: BigInt(v.likeCount),
-          commentCount: BigInt(v.commentCount),
-        },
-      });
-      count++;
-      if (count % 25 === 0) {
-        await prisma.youTubeChannel.update({
-          where: { id: channelId },
-          data: { syncProgress: 35 + Math.floor((count / Math.max(1, details.length)) * 40) },
-        });
-      }
-    }
 
-    // 4. Analytics (last 12 months)
+    for (const batch of chunk(details, 25)) {
+      await prisma.$transaction(
+        batch.map((v) => {
+          const data = {
+            title: v.title,
+            description: v.description,
+            thumbnailUrl: v.thumbnailUrl,
+            publishedAt: v.publishedAt,
+            durationSeconds: v.durationSeconds,
+            tags: v.tags,
+            categoryId: v.categoryId,
+            viewCount: BigInt(v.viewCount),
+            likeCount: BigInt(v.likeCount),
+            commentCount: BigInt(v.commentCount),
+          };
+          return prisma.youTubeVideo.upsert({
+            where: { youtubeId: v.youtubeId },
+            update: data,
+            create: { channelId, youtubeId: v.youtubeId, ...data },
+          });
+        }),
+      );
+    }
+    await prisma.youTubeChannel.update({ where: { id: channelId }, data: { syncProgress: 55 } });
+
+    // 4. Channel analytics (last 12 months)
     const end = new Date();
     const start = startOfYear();
     const channelRows = await fetchChannelAnalytics(channel.connectionId, channel.youtubeId, start, end);
-    if (channelRows) {
-      for (const row of channelRows) {
-        const date = new Date(row.date);
-        if (Number.isNaN(date.getTime())) continue;
-        await prisma.channelAnalytics.upsert({
-          where: { channelId_date: { channelId, date } },
-          update: {
-            views: Math.round(Number(row.views ?? 0)),
-            watchTimeMinutes: Number(row.estimatedMinutesWatched ?? 0),
-            averageViewPercentage: Number(row.averageViewPercentage ?? 0),
-            subscribersGained: Math.round(Number(row.subscribersGained ?? 0)),
-            subscribersLost: Math.round(Number(row.subscribersLost ?? 0)),
-          },
-          create: {
-            channelId,
-            date,
-            views: Math.round(Number(row.views ?? 0)),
-            watchTimeMinutes: Number(row.estimatedMinutesWatched ?? 0),
-            averageViewPercentage: Number(row.averageViewPercentage ?? 0),
-            subscribersGained: Math.round(Number(row.subscribersGained ?? 0)),
-            subscribersLost: Math.round(Number(row.subscribersLost ?? 0)),
-          },
-        });
+    if (channelRows?.length) {
+      const rows = channelRows.filter((row) => !Number.isNaN(new Date(row.date).getTime()));
+      for (const batch of chunk(rows, 50)) {
+        await prisma.$transaction(
+          batch.map((row) => {
+            const date = new Date(row.date);
+            const data = {
+              views: Math.round(Number(row.views ?? 0)),
+              watchTimeMinutes: Number(row.estimatedMinutesWatched ?? 0),
+              averageViewPercentage: Number(row.averageViewPercentage ?? 0),
+              subscribersGained: Math.round(Number(row.subscribersGained ?? 0)),
+              subscribersLost: Math.round(Number(row.subscribersLost ?? 0)),
+            };
+            return prisma.channelAnalytics.upsert({
+              where: { channelId_date: { channelId, date } },
+              update: data,
+              create: { channelId, date, ...data },
+            });
+          }),
+        );
       }
     }
+    await prisma.youTubeChannel.update({ where: { id: channelId }, data: { syncProgress: 75 } });
 
     // 5. Per-video analytics for the 50 most recent videos
     const recent = details.slice(0, 50).map((v) => v.youtubeId);
     if (recent.length) {
-      const videoRows = await fetchVideoAnalytics(channel.connectionId, channel.youtubeId, recent, start, end);
+      const videoRows = await fetchVideoAnalytics(
+        channel.connectionId,
+        channel.youtubeId,
+        recent,
+        start,
+        end,
+      );
       const dbVideos = await prisma.youTubeVideo.findMany({
         where: { channelId },
         select: { id: true, youtubeId: true },
       });
       const map = new Map(dbVideos.map((v) => [v.youtubeId, v.id]));
+
+      const prepared: Array<{ videoId: string; date: Date; data: Record<string, number | null> }> = [];
       const seen = new Set<string>();
       for (const row of videoRows) {
         const ytId = (row as unknown as { video?: string }).video;
@@ -148,35 +146,36 @@ export async function syncChannel(channelId: string) {
         const key = `${dbId}:${row.date}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        await prisma.videoAnalytics.upsert({
-          where: { videoId_date: { videoId: dbId, date } },
-          update: {
+        prepared.push({
+          videoId: dbId,
+          date,
+          data: {
             views: Math.round(Number(row.views ?? 0)),
             impressions: row.impressions != null ? Math.round(Number(row.impressions)) : null,
             impressionsCtr: row.impressionsCtr != null ? Number(row.impressionsCtr) : null,
             watchTimeMinutes: Number(row.estimatedMinutesWatched ?? 0),
             averageViewDuration: Number(row.averageViewDuration ?? 0),
             averageViewPercentage: Number(row.averageViewPercentage ?? 0),
-            subscribersGained: row.subscribersGained != null ? Math.round(Number(row.subscribersGained)) : null,
-            subscribersLost: row.subscribersLost != null ? Math.round(Number(row.subscribersLost)) : null,
-            likes: Math.round(Number(row.likes ?? 0)),
-            comments: Math.round(Number(row.comments ?? 0)),
-          },
-          create: {
-            videoId: dbId,
-            date,
-            views: Math.round(Number(row.views ?? 0)),
-            impressions: row.impressions != null ? Math.round(Number(row.impressions)) : null,
-            impressionsCtr: row.impressionsCtr != null ? Number(row.impressionsCtr) : null,
-            watchTimeMinutes: Number(row.estimatedMinutesWatched ?? 0),
-            averageViewDuration: Number(row.averageViewDuration ?? 0),
-            averageViewPercentage: Number(row.averageViewPercentage ?? 0),
-            subscribersGained: row.subscribersGained != null ? Math.round(Number(row.subscribersGained)) : null,
-            subscribersLost: row.subscribersLost != null ? Math.round(Number(row.subscribersLost)) : null,
+            subscribersGained:
+              row.subscribersGained != null ? Math.round(Number(row.subscribersGained)) : null,
+            subscribersLost:
+              row.subscribersLost != null ? Math.round(Number(row.subscribersLost)) : null,
             likes: Math.round(Number(row.likes ?? 0)),
             comments: Math.round(Number(row.comments ?? 0)),
           },
         });
+      }
+
+      for (const batch of chunk(prepared, 50)) {
+        await prisma.$transaction(
+          batch.map((r) =>
+            prisma.videoAnalytics.upsert({
+              where: { videoId_date: { videoId: r.videoId, date: r.date } },
+              update: r.data,
+              create: { videoId: r.videoId, date: r.date, ...r.data },
+            }),
+          ),
+        );
       }
     }
 

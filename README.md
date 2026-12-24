@@ -155,6 +155,37 @@ Without this, everything still works inline.
 
 ---
 
+## 3.1 Payments & credits (BenixPay)
+
+TubeIQ ships with three plans — **Free $0**, **Pro $5/month**, **Business $14/month** — and
+purchasable AI credits. All paid items are sold through **BenixPay**.
+
+Default credit economics (adjustable by the admin):
+
+- **20 credits per $1** (1 credit ≈ $0.05), capped at 25 credits/$1 so API costs stay below revenue.
+- Minimum credit purchase **$0.50**; thumbnail generation costs **4 credits** ($0.20).
+- Plan allowances: Free 15, Pro 80, Business 240 credits/month; purchased credits never expire.
+
+Configure it in **Admin → Payments** (no redeploy needed):
+
+| Field | Value |
+|---|---|
+| BenixPay base URL | `https://benix.space` |
+| API secret key | your `bp_live_sec_...` key from BenixPay |
+| Webhook signing secret | the webhook secret from BenixPay |
+| Webhook URL (add in BenixPay) | `https://your-domain/api/billing/webhook/benixpay` |
+| Currency / USD→RWF rate | `RWF` / e.g. `1400` |
+| Credits per $1 | `20` (max `25`) |
+| Min / max purchase | `$0.50` / `$500` |
+
+Security: credentials are stored encrypted in the database and never sent to the browser;
+checkout amounts and credits are computed server-side; webhooks are verified with a timing-safe
+HMAC-SHA256 check over the raw body using `X-BenixPay-Signature`, and order fulfillment is
+idempotent. Env fallbacks (`BENIXPAY_SECRET_KEY`, `BENIXPAY_WEBHOOK_SECRET`, etc.) are supported
+but the admin panel takes precedence.
+
+---
+
 ## 4. Local development (optional)
 
 You don't need local Postgres — set `DATABASE_URL` to your hosted database.
