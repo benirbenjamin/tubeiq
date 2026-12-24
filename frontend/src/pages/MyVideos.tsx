@@ -21,9 +21,24 @@ interface VideoRow {
   likeCount: number;
   commentCount: number;
   optimizationStatus: string;
+  privacyStatus?: string | null;
+  uploadStatus?: string | null;
+  publishAt?: string | null;
   ctr?: number | null;
   avgRetention?: number | null;
   channel?: { title: string; avatarUrl?: string | null };
+}
+
+function visibilityLabel(v: VideoRow) {
+  if (v.publishAt) return "scheduled";
+  return v.privacyStatus ?? "unknown";
+}
+
+function visibilityVariant(v: VideoRow): "success" | "warning" | "purple" | "outline" {
+  if (v.publishAt) return "purple";
+  if (v.privacyStatus === "public") return "success";
+  if (v.privacyStatus === "private") return "warning";
+  return "outline";
 }
 
 export default function MyVideos() {
@@ -33,6 +48,7 @@ export default function MyVideos() {
   const [page, setPage] = useState(1);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
+  const [privacyStatus, setPrivacyStatus] = useState("");
   const [sort, setSort] = useState("publishedAt");
   const [fetching, setFetching] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -44,7 +60,15 @@ export default function MyVideos() {
     setFetching(true);
     try {
       const { data } = await api.get("/videos", {
-        params: { channelId: activeId, page, pageSize, q, status: status || undefined, sort },
+        params: {
+          channelId: activeId,
+          page,
+          pageSize,
+          q,
+          status: status || undefined,
+          privacyStatus: privacyStatus || undefined,
+          sort,
+        },
       });
       setVideos(data.videos);
       setTotal(data.total);
@@ -53,7 +77,7 @@ export default function MyVideos() {
     } finally {
       setFetching(false);
     }
-  }, [activeId, page, q, status, sort]);
+  }, [activeId, page, q, status, privacyStatus, sort]);
 
   useEffect(() => {
     const t = setTimeout(() => void loadVideos(), 250);
@@ -120,6 +144,12 @@ export default function MyVideos() {
             <option value="analyzed">Analyzed</option>
             <option value="optimized">Optimized</option>
           </Select>
+          <Select value={privacyStatus} onChange={(e) => { setPrivacyStatus(e.target.value); setPage(1); }} className="w-40">
+            <option value="">All visibility</option>
+            <option value="public">Public</option>
+            <option value="unlisted">Unlisted</option>
+            <option value="private">Private / scheduled</option>
+          </Select>
           <Select value={sort} onChange={(e) => setSort(e.target.value)} className="w-44">
             <option value="publishedAt">Newest first</option>
             <option value="viewCount">Most viewed</option>
@@ -159,13 +189,18 @@ export default function MyVideos() {
                 ) : (
                   <div className="flex h-full items-center justify-center text-muted-foreground"><VideoIcon /></div>
                 )}
+                <Badge variant={visibilityVariant(v)} className="absolute left-2 top-2 capitalize">
+                  {visibilityLabel(v)}
+                </Badge>
                 <Badge variant={v.optimizationStatus === "optimized" ? "success" : v.optimizationStatus === "analyzed" ? "default" : "outline"} className="absolute right-2 top-2">
                   {v.optimizationStatus}
                 </Badge>
               </div>
               <div className="space-y-2 p-3">
                 <p className="line-clamp-2 text-sm font-medium text-white">{v.title}</p>
-                <p className="text-xs text-muted-foreground">{formatDate(v.publishedAt)}</p>
+                <p className="text-xs text-muted-foreground">
+                  {v.publishAt ? `Scheduled for ${formatDate(v.publishAt)}` : formatDate(v.publishedAt)}
+                </p>
                 <div className="flex items-center gap-3 text-xs text-muted-foreground">
                   <span className="flex items-center gap-1"><Eye size={12} /> {formatNumber(v.viewCount)}</span>
                   <span className="flex items-center gap-1"><ThumbsUp size={12} /> {formatNumber(v.likeCount)}</span>

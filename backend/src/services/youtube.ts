@@ -214,6 +214,10 @@ export interface VideoSnapshot {
   viewCount: number;
   likeCount: number;
   commentCount: number;
+  privacyStatus?: string;
+  uploadStatus?: string;
+  publishAt?: Date;
+  madeForKids?: boolean;
 }
 
 function parseDuration(iso?: string | null): number {
@@ -235,7 +239,7 @@ export async function fetchVideoDetails(
   for (let i = 0; i < videoIds.length; i += 50) {
     const batch = videoIds.slice(i, i + 50);
     const { data } = await youtube.videos.list({
-      part: ["snippet", "statistics", "contentDetails"],
+      part: ["snippet", "statistics", "contentDetails", "status"],
       id: batch,
     });
     for (const v of data.items ?? []) {
@@ -255,6 +259,10 @@ export async function fetchVideoDetails(
         viewCount: Number(v.statistics?.viewCount ?? 0),
         likeCount: Number(v.statistics?.likeCount ?? 0),
         commentCount: Number(v.statistics?.commentCount ?? 0),
+        privacyStatus: v.status?.privacyStatus ?? undefined,
+        uploadStatus: v.status?.uploadStatus ?? undefined,
+        publishAt: v.status?.publishAt ? new Date(v.status.publishAt) : undefined,
+        madeForKids: v.status?.madeForKids ?? undefined,
       });
     }
   }
@@ -434,6 +442,145 @@ export async function updateChannelMetadata(
             : branding.channel?.keywords,
           country: patch.country ?? branding.channel?.country,
         },
+      },
+    },
+  });
+  return res.data;
+}
+
+export async function updateVideoStatus(
+  connectionId: string,
+  videoYoutubeId: string,
+  patch: {
+    privacyStatus: "public" | "unlisted" | "private";
+    publishAt?: Date | null;
+    madeForKids?: boolean;
+  },
+) {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+
+  const { data } = await youtube.videos.list({ part: ["status"], id: [videoYoutubeId] });
+  const current = data.items?.[0]?.status;
+  if (!current) throw new Error("Video not found on YouTube");
+
+  // Send only writable status fields (read-only fields such as uploadStatus and
+  // madeForKids are rejected by videos.update on some API versions).
+  const status: Record<string, unknown> = {
+    privacyStatus: patch.privacyStatus,
+    ...(current.license ? { license: current.license } : {}),
+    ...(typeof current.embeddable === "boolean" ? { embeddable: current.embeddable } : {}),
+    ...(typeof current.publicStatsViewable === "boolean"
+      ? { publicStatsViewable: current.publicStatsViewable }
+      : {}),
+    ...(typeof current.selfDeclaredMadeForKids === "boolean"
+      ? { selfDeclaredMadeForKids: current.selfDeclaredMadeForKids }
+      : {}),
+  };
+  if (patch.madeForKids !== undefined) {
+    status.selfDeclaredMadeForKids = patch.madeForKids;
+  }
+  if (patch.publishAt) {
+    status.publishAt = patch.publishAt.toISOString();
+  } else if (current.publishAt) {
+    status.publishAt = null;
+  }
+
+  const res = await youtube.videos.update({
+    part: ["status"],
+    requestBody: { id: videoYoutubeId, status: status as never },
+  });
+  return res.data;
+}
+
+export async function deleteVideo(connectionId: string, videoYoutubeId: string) {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  await youtube.videos.delete({ id: videoYoutubeId });
+  return { ok: true };
+}
+
+export interface YouTubeComment {
+  id: string;
+  authorName: string;
+  authorAvatarUrl?: string;
+  text: string;
+  likeCount: number;
+  publishedAt?: string;
+  canReply: boolean;
+  replies: Array<{
+    id: string;
+    authorName: string;
+    authorAvatarUrl?: string;
+    text: string;
+    likeCount: number;
+    publishedAt?: string;
+  }>;
+}
+
+export async function fetchVideoComments(
+  connectionId: string,
+  videoYoutubeId: string,
+  options: { maxResults?: number; pageToken?: string; order?: "time" | "relevance" } = {},
+): Promise<{ comments: YouTubeComment[]; nextPageToken?: string; disabled?: boolean }> {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  try {
+    const { data } = await youtube.commentThreads.list({
+      part: ["snippet", "replies"],
+      videoId: videoYoutubeId,
+      maxResults: Math.min(100, Math.max(1, options.maxResults ?? 50)),
+      pageToken: options.pageToken,
+      order: options.order ?? "time",
+      textFormat: "plainText",
+    });
+
+    const comments: YouTubeComment[] = (data.items ?? []).map((thread) => {
+      const top = thread.snippet?.topLevelComment;
+      const s = top?.snippet;
+      return {
+        id: top?.id ?? thread.id ?? "",
+        authorName: s?.authorDisplayName ?? "Viewer",
+        authorAvatarUrl: s?.authorProfileImageUrl ?? undefined,
+        text: s?.textDisplay ?? s?.textOriginal ?? "",
+        likeCount: Number(s?.likeCount ?? 0),
+        publishedAt: s?.publishedAt ?? undefined,
+        canReply: Boolean(thread.snippet?.canReply),
+        replies: (thread.replies?.comments ?? []).map((reply) => ({
+          id: reply.id ?? "",
+          authorName: reply.snippet?.authorDisplayName ?? "Creator",
+          authorAvatarUrl: reply.snippet?.authorProfileImageUrl ?? undefined,
+          text: reply.snippet?.textDisplay ?? reply.snippet?.textOriginal ?? "",
+          likeCount: Number(reply.snippet?.likeCount ?? 0),
+          publishedAt: reply.snippet?.publishedAt ?? undefined,
+        })),
+      };
+    });
+
+    return { comments, nextPageToken: data.nextPageToken ?? undefined };
+  } catch (err) {
+    const errors = (err as { errors?: Array<{ reason?: string }> }).errors;
+    const reason = errors?.[0]?.reason;
+    if (reason === "commentsDisabled" || reason === "forbidden") {
+      return { comments: [], disabled: true };
+    }
+    throw err;
+  }
+}
+
+export async function replyToComment(
+  connectionId: string,
+  parentCommentId: string,
+  text: string,
+) {
+  const auth = await getAuthedClient(connectionId);
+  const youtube = google.youtube({ version: "v3", auth });
+  const res = await youtube.comments.insert({
+    part: ["snippet"],
+    requestBody: {
+      snippet: {
+        parentId: parentCommentId,
+        textOriginal: text,
       },
     },
   });

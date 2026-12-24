@@ -7,6 +7,9 @@ import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth, requireVerified } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { aiLimiter } from "../middleware/rateLimit.js";
+import { computeDescriptionScore } from "../services/contentAudit.js";
+import { loadChannelAudit } from "../services/channelAudit.js";
+import { activeTextModelName } from "../services/openai.js";
 
 const router = Router();
 
@@ -57,7 +60,88 @@ router.post(
       keywords: req.body.keywords,
       timestamps: req.body.timestamps,
     });
-    res.json({ original: video.description, ...result });
+    const score = computeDescriptionScore(result.description, {
+      title: video.title,
+      keywords: result.keywords?.length ? result.keywords : req.body.keywords ?? video.tags,
+    });
+    const currentScore = computeDescriptionScore(video.description, {
+      title: video.title,
+      keywords: video.tags,
+    });
+    res.json({ original: video.description, ...result, score, currentScore });
+  }),
+);
+
+/** Deterministic description score for arbitrary text or a stored video. */
+router.post(
+  "/description-score",
+  requireAuth,
+  validate(
+    z.object({
+      videoId: z.string().min(1).optional(),
+      text: z.string().max(10000).optional(),
+      title: z.string().max(300).optional(),
+      keywords: z.array(z.string()).optional(),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    let text = req.body.text as string | undefined;
+    let title = req.body.title as string | undefined;
+    let keywords = req.body.keywords as string[] | undefined;
+
+    if (req.body.videoId) {
+      const video = await ownedVideo(req.user!.id, req.body.videoId);
+      if (text === undefined) text = video.description ?? "";
+      title = title ?? video.title;
+      keywords = keywords?.length ? keywords : video.tags;
+    }
+    if (text === undefined) throw new HttpError(422, "Provide text or a videoId to score");
+    res.json({ score: computeDescriptionScore(text, { title, keywords }) });
+  }),
+);
+
+/** Deep AI content, monetization and reused-content audit with boost strategy. */
+router.post(
+  "/content-audit",
+  requireAuth,
+  requireVerified,
+  aiLimiter,
+  validate(z.object({ channelId: z.string().min(1) })),
+  asyncHandler(async (req, res) => {
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: req.body.channelId, userId: req.user!.id },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+
+    const ctx = await buildChannelContext(channel.id);
+    const { audit } = await loadChannelAudit(channel.id);
+    const signals = {
+      overallContentScore: audit.overallContentScore,
+      monetization: audit.monetization,
+      reusedContent: audit.reusedContent,
+      unusualText: {
+        affectedVideos: audit.unusualText.affectedVideos,
+        findings: audit.unusualText.findings.slice(0, 12).map((f) => ({ video: f.title, ...f.issue })),
+      },
+      contentStrategy: audit.contentStrategy,
+      descriptionScores: audit.descriptionScores.slice(0, 10),
+      coreIssues: audit.coreIssues.slice(0, 12),
+      boostOpportunities: audit.boostOpportunities,
+    };
+
+    const result = await ai.auditChannelContent(req.user!.id, ctx, signals);
+
+    await prisma.aIAnalysis.create({
+      data: {
+        userId: req.user!.id,
+        channelId: channel.id,
+        kind: "audit",
+        model: activeTextModelName(),
+        output: { ai: result, audit } as any,
+      },
+    });
+
+    res.json({ audit, ai: result });
   }),
 );
 

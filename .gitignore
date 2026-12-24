@@ -10,5 +10,7 @@ coverage/
 .turbo/
 .vercel
 frontend/.vite
+frontend/public/robots.txt
+frontend/public/sitemap.xml
 backend/prisma/migrations/dev.db*
 *.tsbuildinfo

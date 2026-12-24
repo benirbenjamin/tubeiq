@@ -9,6 +9,12 @@ import { ai, activeTextModelName } from "../services/openai.js";
 import { buildChannelContext } from "../services/sync.js";
 import { emailService } from "../services/email.js";
 import { logger } from "../lib/logger.js";
+import { loadChannelAudit } from "../services/channelAudit.js";
+import { updateChannelMetadata } from "../services/youtube.js";
+import { parseKeywordList } from "../lib/keywords.js";
+import { audit } from "../services/audit.js";
+import { z } from "zod";
+import { validate } from "../middleware/validate.js";
 
 const router = Router();
 
@@ -124,6 +130,104 @@ router.post(
     }
 
     res.json({ ok: true, background: enqueued });
+  }),
+);
+
+/** Deterministic content, monetization and reused-content audit. */
+router.get(
+  "/:id/audit",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: req.params.id, userId: req.user!.id },
+      select: { id: true },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+    const { audit: result } = await loadChannelAudit(channel.id);
+    res.json({ audit: result });
+  }),
+);
+
+/** Update channel branding (title, description, keywords, country) with approval. */
+router.patch(
+  "/:id/settings",
+  requireAuth,
+  requireVerified,
+  validate(
+    z.object({
+      title: z.string().trim().min(1).max(100).optional(),
+      description: z.string().max(1000).optional(),
+      keywords: z.union([z.array(z.string()), z.string()]).optional(),
+      country: z.string().trim().regex(/^[A-Za-z]{2}$/, "Country must be a 2-letter ISO code").optional().or(z.literal("")),
+      approved: z.literal(true),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: req.params.id, userId: req.user!.id },
+      include: { connection: true },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+    if (channel.connection.revoked) throw new HttpError(422, "YouTube connection is revoked. Reconnect to update settings.");
+
+    const body = req.body as {
+      title?: string;
+      description?: string;
+      keywords?: string[] | string;
+      country?: string;
+    };
+    const keywordList =
+      body.keywords === undefined
+        ? undefined
+        : Array.isArray(body.keywords)
+          ? parseKeywordList(body.keywords.join(", "))
+          : parseKeywordList(body.keywords);
+
+    if (
+      body.title === undefined &&
+      body.description === undefined &&
+      keywordList === undefined &&
+      body.country === undefined
+    ) {
+      throw new HttpError(422, "No channel settings to update");
+    }
+
+    const before = {
+      title: channel.title,
+      description: channel.description,
+      keywords: channel.keywords,
+      country: channel.country,
+    };
+
+    try {
+      await updateChannelMetadata(channel.connectionId, channel.youtubeId, {
+        title: body.title,
+        description: body.description,
+        keywords: keywordList,
+        country: body.country || undefined,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "YouTube update failed";
+      throw new HttpError(502, `YouTube rejected the channel update: ${message}`);
+    }
+
+    const updated = await prisma.youTubeChannel.update({
+      where: { id: channel.id },
+      data: {
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.description !== undefined ? { description: body.description } : {}),
+        ...(keywordList !== undefined ? { keywords: keywordList.join(", ") } : {}),
+        ...(body.country ? { country: body.country.toUpperCase() } : {}),
+      },
+    });
+
+    await audit("channel.settings_updated", {
+      userId: req.user!.id,
+      metadata: { channelId: channel.id, before, after: { title: updated.title, description: updated.description, keywords: updated.keywords, country: updated.country } },
+      ipAddress: req.ip,
+    });
+
+    res.json({ ok: true, channel: serialiseChannel(updated) });
   }),
 );
 

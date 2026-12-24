@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import {
   Users, Eye, Video, Sparkles, Youtube, ArrowRight, RefreshCw, Activity, Zap,
+  ShieldAlert, MessageSquare, SlidersHorizontal,
 } from "lucide-react";
 import { api, apiErrorMessage, startYouTubeOAuth } from "@/lib/api";
 import { useChannels } from "@/hooks/useChannels";
@@ -203,6 +204,9 @@ export default function Dashboard() {
           <CardTitle>Quick actions</CardTitle>
           <div className="mt-4 grid gap-2 sm:grid-cols-2">
             <QuickLink to="/videos" label="Browse videos" icon={<Video size={16} />} />
+            <QuickLink to="/audit" label="Content audit" icon={<ShieldAlert size={16} />} />
+            <QuickLink to="/comments" label="Comments & replies" icon={<MessageSquare size={16} />} />
+            <QuickLink to="/channel-settings" label="Channel settings" icon={<SlidersHorizontal size={16} />} />
             <QuickLink to="/thumbnails" label="Thumbnail Studio" icon={<Sparkles size={16} />} />
             <QuickLink to="/ideas" label="Content ideas" icon={<Zap size={16} />} />
             <QuickLink to="/optimization" label="Optimize now" icon={<Activity size={16} />} />

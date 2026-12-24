@@ -80,6 +80,11 @@ export async function syncChannel(channelId: string) {
             viewCount: BigInt(v.viewCount),
             likeCount: BigInt(v.likeCount),
             commentCount: BigInt(v.commentCount),
+            privacyStatus: v.privacyStatus ?? null,
+            uploadStatus: v.uploadStatus ?? null,
+            publishAt: v.publishAt ?? null,
+            madeForKids: v.madeForKids ?? null,
+            statusSyncedAt: new Date(),
           };
           return prisma.youTubeVideo.upsert({
             where: { youtubeId: v.youtubeId },

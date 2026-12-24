@@ -1,6 +1,14 @@
 import { LegalShell } from "@/components/LegalShell";
+import { useSeo } from "@/lib/seo";
 
 export default function Terms() {
+  useSeo({
+    title: "Terms of Service — TubeIQ",
+    description:
+      "TubeIQ Terms of Service covering accounts, YouTube OAuth integration, acceptable use, AI-generated content, subscriptions and credits.",
+    path: "/terms",
+  });
+
   return (
     <LegalShell
       title="Terms of Service"

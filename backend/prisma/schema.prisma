@@ -204,6 +204,11 @@ model YouTubeVideo {
   viewCount       BigInt   @default(0)
   likeCount       BigInt   @default(0)
   commentCount    BigInt   @default(0)
+  privacyStatus   String?  // public | unlisted | private
+  uploadStatus    String?  // uploaded | processed | failed | rejected
+  publishAt       DateTime? // scheduled publish time (privacy must be private)
+  madeForKids     Boolean?
+  statusSyncedAt  DateTime?
   optimizationStatus String @default("unanalyzed") // unanalyzed | analyzed | optimized
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt

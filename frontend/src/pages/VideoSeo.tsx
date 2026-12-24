@@ -10,6 +10,13 @@ import { Badge, EmptyState, Spinner } from "@/components/ui/misc";
 
 interface VideoOption { id: string; title: string }
 
+interface DescriptionScore {
+  score: number;
+  breakdown: Array<{ key: string; label: string; score: number; max: number; note: string }>;
+  issues: Array<{ code: string; severity: string; message: string; fix: string }>;
+  suggestions: string[];
+}
+
 type Tab = "titles" | "description" | "keywords";
 
 export default function VideoSeo() {
@@ -21,6 +28,7 @@ export default function VideoSeo() {
 
   const [titles, setTitles] = useState<Array<{ title: string; rationale: string; keywords: string[] }>>([]);
   const [description, setDescription] = useState("");
+  const [descScore, setDescScore] = useState<DescriptionScore | null>(null);
   const [hashtags, setHashtags] = useState<string[]>([]);
   const [keywords, setKeywords] = useState<Array<{ keyword: string; intent: string; relevance: number }>>([]);
   const [tags, setTags] = useState<string[]>([]);
@@ -55,13 +63,31 @@ export default function VideoSeo() {
         setDescription(data.description);
         setEditableDesc(data.description);
         setHashtags(data.hashtags);
+        setDescScore(data.score ?? null);
       } else {
         const { data } = await api.post("/ai/keywords", { videoId });
         setKeywords(data.keywords);
         setTags(data.tags);
         setEditableTags(data.tags.join(", "));
       }
-      toast.success("Generated with OpenAI");
+      toast.success("Generated with AI");
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function scoreDescription() {
+    if (!videoId) return;
+    setBusy(true);
+    try {
+      const { data } = await api.post<{ score: DescriptionScore }>("/ai/description-score", {
+        videoId,
+        text: editableDesc,
+      });
+      setDescScore(data.score);
+      toast.success(`Description score: ${data.score.score}/100`);
     } catch (err) {
       toast.error(apiErrorMessage(err));
     } finally {
@@ -171,14 +197,57 @@ export default function VideoSeo() {
             <div className="mt-4 space-y-3">
               <Textarea className="min-h-[240px]" value={editableDesc} onChange={(e) => setEditableDesc(e.target.value)} />
               <div className="flex flex-wrap gap-1">{hashtags.map((h) => <Badge key={h} variant="purple">{h}</Badge>)}</div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="gradient" loading={busy} onClick={() => apply({ description: editableDesc })}>
                   <Send size={14} /> Apply to YouTube
                 </Button>
                 <Button size="sm" variant="outline" onClick={() => copy(editableDesc)}>
                   {copied === editableDesc ? <Check size={14} /> : <Copy size={14} />} Copy
                 </Button>
+                <Button size="sm" variant="outline" loading={busy} onClick={() => void scoreDescription()}>
+                  <Check size={14} /> Score description
+                </Button>
               </div>
+
+              {descScore && (
+                <div className="rounded-xl border border-border bg-background/40 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-white">SEO description score</p>
+                    <Badge variant={descScore.score >= 75 ? "success" : descScore.score >= 50 ? "warning" : "danger"}>
+                      {descScore.score}/100
+                    </Badge>
+                  </div>
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    {descScore.breakdown.map((part) => (
+                      <div key={part.key}>
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-foreground/80">{part.label}</span>
+                          <span className="text-muted-foreground">{part.score}/{part.max}</span>
+                        </div>
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-primary to-accent"
+                            style={{ width: `${Math.round((part.score / part.max) * 100)}%` }}
+                          />
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">{part.note}</p>
+                      </div>
+                    ))}
+                  </div>
+                  {descScore.issues.length > 0 && (
+                    <div className="mt-3 space-y-1">
+                      {descScore.issues.map((issue, i) => (
+                        <p key={i} className="text-xs text-amber-300/90">• {issue.message} <span className="text-foreground/70">{issue.fix}</span></p>
+                      ))}
+                    </div>
+                  )}
+                  {descScore.suggestions.length > 0 && (
+                    <ul className="mt-3 list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                      {descScore.suggestions.map((s, i) => <li key={i}>{s}</li>)}
+                    </ul>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </Card>

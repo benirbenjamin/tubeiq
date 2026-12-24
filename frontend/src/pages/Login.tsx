@@ -5,6 +5,7 @@ import { api, apiErrorMessage } from "@/lib/api";
 import { useAuth, type User } from "@/store/auth";
 import { Button } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/input";
+import { useSeo } from "@/lib/seo";
 
 export default function Login() {
   const navigate = useNavigate();
@@ -14,7 +15,7 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const from = (location.state as { from?: string } | null)?.from ?? "/";
+  const from = (location.state as { from?: string } | null)?.from ?? "/dashboard";
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -61,10 +62,16 @@ export default function Login() {
 }
 
 export function AuthLayout({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
+  useSeo({
+    title: `${title} — TubeIQ`,
+    description: `${subtitle}. Sign in or create your secure TubeIQ account to optimize your YouTube channel with AI.`,
+    noindex: true,
+  });
+
   return (
     <div className="flex min-h-screen items-center justify-center px-4 py-10">
       <div className="w-full max-w-md">
-        <Link to="/welcome" className="mb-8 flex items-center justify-center gap-2">
+        <Link to="/" className="mb-8 flex items-center justify-center gap-2">
           <img src="/logo.svg" className="h-9 w-9" alt="TubeIQ" />
           <span className="text-xl font-extrabold text-white">Tube<span className="text-primary">IQ</span></span>
         </Link>

@@ -187,6 +187,12 @@ export default function Register() {
           Create account
         </Button>
       </form>
+      <p className="mt-4 text-center text-xs text-muted-foreground">
+        By creating an account you agree to our{" "}
+        <Link to="/terms" className="text-primary hover:underline">Terms of Service</Link>,{" "}
+        <Link to="/privacy" className="text-primary hover:underline">Privacy Policy</Link> and{" "}
+        <Link to="/disclaimer" className="text-primary hover:underline">Disclaimer</Link>.
+      </p>
       <p className="mt-6 text-center text-sm text-muted-foreground">
         Already have an account?{" "}
         <Link to="/login" className="font-medium text-primary hover:underline">

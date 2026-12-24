@@ -16,7 +16,10 @@ import {
   Settings,
   HelpCircle,
   Shield,
+  ShieldAlert,
   Bell,
+  MessageSquare,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -24,9 +27,11 @@ import { cn } from "@/lib/utils";
 import { useAuth } from "@/store/auth";
 
 const items = [
-  { to: "/", label: "Overview", icon: LayoutDashboard },
+  { to: "/dashboard", label: "Overview", icon: LayoutDashboard },
   { to: "/analyzer", label: "Channel Analyzer", icon: Activity },
   { to: "/videos", label: "My Videos", icon: Video },
+  { to: "/audit", label: "Content Audit", icon: ShieldAlert },
+  { to: "/comments", label: "Comments", icon: MessageSquare },
   { to: "/seo", label: "Video SEO", icon: Search },
   { to: "/thumbnails", label: "Thumbnail Studio", icon: Image },
   { to: "/ideas", label: "Content Ideas", icon: Lightbulb },
@@ -35,6 +40,7 @@ const items = [
   { to: "/optimization", label: "Optimization Center", icon: Sparkles },
   { to: "/analytics", label: "Analytics", icon: BarChart3 },
   { to: "/channels", label: "Connected Channels", icon: Youtube },
+  { to: "/channel-settings", label: "Channel Settings", icon: SlidersHorizontal },
   { to: "/subscription", label: "Subscription", icon: CreditCard },
   { to: "/notifications", label: "Notifications", icon: Bell },
   { to: "/settings", label: "Settings", icon: Settings },
@@ -100,7 +106,7 @@ export function Sidebar({
             <NavLink
               key={to}
               to={to}
-              end={to === "/"}
+              end={to === "/dashboard"}
               onClick={onClose}
               title={label}
               className={({ isActive }) =>

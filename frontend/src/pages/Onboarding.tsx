@@ -5,11 +5,18 @@ import { toast } from "sonner";
 import { startYouTubeOAuth } from "@/lib/api";
 import { useAuth } from "@/store/auth";
 import { Button } from "@/components/ui/button";
+import { useSeo } from "@/lib/seo";
 
 export default function Onboarding() {
   const navigate = useNavigate();
   const { user, fetchMe } = useAuth();
   const [loading, setLoading] = useState(false);
+
+  useSeo({
+    title: "Connect your YouTube channel — TubeIQ",
+    description: "Connect your YouTube channel to start AI-powered SEO and growth analysis.",
+    noindex: true,
+  });
 
   async function connect() {
     setLoading(true);
@@ -23,7 +30,7 @@ export default function Onboarding() {
 
   async function skip() {
     await fetchMe();
-    navigate("/", { replace: true });
+    navigate("/dashboard", { replace: true });
   }
 
   return (

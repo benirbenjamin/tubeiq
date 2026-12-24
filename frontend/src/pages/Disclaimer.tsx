@@ -1,6 +1,14 @@
 import { LegalShell } from "@/components/LegalShell";
+import { useSeo } from "@/lib/seo";
 
 export default function Disclaimer() {
+  useSeo({
+    title: "Disclaimer — TubeIQ YouTube SEO & Growth Tool",
+    description:
+      "Important information about TubeIQ: not affiliated with YouTube, Google, vidIQ or TubeBuddy; AI recommendations are estimates and channel changes require your approval.",
+    path: "/disclaimer",
+  });
+
   return (
     <LegalShell
       title="Disclaimer"
@@ -10,6 +18,8 @@ export default function Disclaimer() {
       <p>
         TubeIQ is an independent product and is not endorsed by, affiliated with, or sponsored by
         YouTube, Google LLC, or any of their subsidiaries. YouTube is a trademark of Google LLC.
+        vidIQ and TubeBuddy are trademarks of their respective owners; TubeIQ is an independent
+        alternative and is not affiliated with either product.
       </p>
 
       <h2 className="text-lg font-semibold text-white">No guarantee of results</h2>

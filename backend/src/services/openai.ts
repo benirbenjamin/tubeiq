@@ -370,6 +370,62 @@ const reportSchema = z.object({
   nextSteps: z.array(z.string()),
 });
 
+const commentRepliesSchema = z.object({
+  sentiment: z.enum(["positive", "neutral", "negative", "question", "spam"]),
+  replies: z.array(
+    z.object({
+      text: z.string(),
+      tone: z.enum(["friendly", "professional", "witty", "helpful", "concise"]),
+      rationale: z.string(),
+    }),
+  ),
+});
+
+const contentAuditSchema = z.object({
+  summary: z.string(),
+  monetization: z.object({
+    riskLevel: z.enum(["low", "medium", "high"]),
+    explanation: z.string(),
+    actions: z.array(z.string()),
+  }),
+  reusedContent: z.object({
+    likelihood: z.number(),
+    explanation: z.string(),
+    signals: z.array(z.string()),
+    actions: z.array(z.string()),
+  }),
+  unusualText: z.object({
+    summary: z.string(),
+    findings: z.array(z.string()),
+    actions: z.array(z.string()),
+  }),
+  contentStrategy: z.object({
+    assessment: z.string(),
+    strengths: z.array(z.string()),
+    gaps: z.array(z.string()),
+    pillars: z.array(z.string()),
+  }),
+  boostStrategy: z.object({
+    goal: z.string(),
+    steps: z.array(
+      z.object({
+        priority: z.enum(["high", "medium", "low"]),
+        title: z.string(),
+        action: z.string(),
+        expectedImpact: z.string(),
+      }),
+    ),
+    videoFixes: z.array(
+      z.object({
+        videoTitle: z.string(),
+        issue: z.string(),
+        fix: z.string(),
+      }),
+    ),
+  }),
+  quickWins: z.array(z.string()),
+});
+
 // ===========================================================================
 // CONTEXT SERIALIZATION (keep prompts small & relevant)
 // ===========================================================================
@@ -712,6 +768,69 @@ export const ai = {
       maxTokens: 1800,
       cacheKey: `report:${ctx.title}:${ctx.subscriberCount}:${ctx.videoCount}`,
       credits: 1,
+    });
+  },
+
+  async generateCommentReplies(
+    userId: string,
+    input: {
+      comment: string;
+      author?: string;
+      videoTitle?: string;
+      channelTitle?: string;
+      tone?: string;
+    },
+  ) {
+    return runStructured({
+      feature: "generateCommentReplies",
+      userId,
+      schema: commentRepliesSchema,
+      schemaName: "comment_replies",
+      system: SYSTEM_BASE,
+      prompt:
+        "Write 3 ready-to-post replies to this YouTube comment. Match the requested tone (default friendly). " +
+        "Be genuinely helpful, concise, human and respectful. Never promise results, never ask for personal data, " +
+        "and do not use spam or links. Detect the comment sentiment. Return replies with the tone and a short rationale.\n" +
+        JSON.stringify({
+          comment: input.comment.slice(0, 2000),
+          author: input.author,
+          videoTitle: input.videoTitle,
+          channelTitle: input.channelTitle,
+          tone: input.tone ?? "friendly",
+        }),
+      temperature: 0.7,
+      maxTokens: 900,
+      credits: 1,
+    });
+  },
+
+  async auditChannelContent(
+    userId: string,
+    ctx: ChannelContext,
+    auditSummary: Record<string, unknown>,
+  ) {
+    return runStructured({
+      feature: "auditChannelContent",
+      userId,
+      schema: contentAuditSchema,
+      schemaName: "content_audit",
+      system: SYSTEM_BASE,
+      prompt:
+        "Act as a YouTube monetization and growth auditor. Using the deterministic audit signals and channel data, " +
+        "explain the core issues in plain language and build an actionable video-boost strategy.\n" +
+        "Guidance:\n" +
+        "- reusedContent.likelihood must be your estimate 0-100 based on duplicates, copy-pasted descriptions, compilations/re-uploads and originality signals; explain what cannot be verified automatically.\n" +
+        "- monetization risk must reflect reused content, unusual/spammy text, misleading metadata and thin descriptions. Never claim to know YouTube's internal review result.\n" +
+        "- unusualText findings should reference specific problematic patterns (hidden characters, excessive emoji, ALL CAPS, keyword stuffing, repeated lines, suspicious links).\n" +
+        "- boostStrategy must be concrete: prioritized steps and specific video fixes likely to increase views (titles, thumbnails, hooks, chapters, packaging, distribution).\n" +
+        "- Do not invent metrics that were not provided.\n\n" +
+        "CHANNEL:\n" +
+        compactChannel(ctx) +
+        "\n\nDETERMINISTIC AUDIT SIGNALS:\n" +
+        JSON.stringify(auditSummary),
+      temperature: 0.4,
+      maxTokens: 3000,
+      credits: 2,
     });
   },
 };

@@ -5,7 +5,16 @@ import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth, requireVerified } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { ai, activeTextModelName } from "../services/openai.js";
-import { updateVideoMetadata } from "../services/youtube.js";
+import {
+  updateVideoMetadata,
+  updateVideoStatus,
+  deleteVideo,
+  fetchVideoComments,
+  replyToComment,
+} from "../services/youtube.js";
+import { computeDescriptionScore } from "../services/contentAudit.js";
+import { aiLimiter } from "../middleware/rateLimit.js";
+import { audit } from "../services/audit.js";
 import { enqueue } from "../workers/queues.js";
 
 const router = Router();
@@ -29,6 +38,7 @@ router.get(
     const q = String(req.query.q ?? "").trim();
     const channelId = req.query.channelId ? String(req.query.channelId) : undefined;
     const status = req.query.status ? String(req.query.status) : undefined;
+    const privacyStatus = req.query.privacyStatus ? String(req.query.privacyStatus) : undefined;
     const sort = String(req.query.sort ?? "publishedAt");
     const order = String(req.query.order ?? "desc") === "asc" ? "asc" : "desc";
 
@@ -44,6 +54,7 @@ router.get(
       channelId: { in: channelIds },
       ...(q ? { title: { contains: q, mode: "insensitive" as const } } : {}),
       ...(status ? { optimizationStatus: status } : {}),
+      ...(privacyStatus ? { privacyStatus } : {}),
     };
 
     const sortField = ["publishedAt", "viewCount", "likeCount", "commentCount", "title"].includes(sort)
@@ -102,6 +113,10 @@ router.get(
     res.json({
       video: serialiseVideo(rest),
       analysis: aiAnalyses[0]?.output ?? null,
+      descriptionScore: computeDescriptionScore(video.description, {
+        title: video.title,
+        keywords: video.tags,
+      }),
     });
   }),
 );
@@ -242,6 +257,256 @@ router.post(
         data: { status: "failed", error: message },
       });
       throw new HttpError(502, `YouTube rejected the change: ${message}`);
+    }
+  }),
+);
+
+/** Change visibility or schedule a video. Requires explicit approval. */
+router.patch(
+  "/:id/status",
+  requireAuth,
+  requireVerified,
+  validate(
+    z.object({
+      privacyStatus: z.enum(["public", "unlisted", "private"]),
+      publishAt: z.string().nullable().optional(),
+      madeForKids: z.boolean().optional(),
+      approved: z.literal(true),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: req.params.id, channel: { userId: req.user!.id } },
+      include: { channel: true },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    const body = req.body as {
+      privacyStatus: "public" | "unlisted" | "private";
+      publishAt?: string | null;
+      madeForKids?: boolean;
+    };
+
+    let publishAt: Date | null = null;
+    if (body.publishAt) {
+      publishAt = new Date(body.publishAt);
+      if (Number.isNaN(publishAt.getTime())) throw new HttpError(422, "Invalid schedule date");
+      if (publishAt.getTime() <= Date.now() + 60_000) {
+        throw new HttpError(422, "Schedule time must be at least one minute in the future");
+      }
+      if (body.privacyStatus !== "private") {
+        throw new HttpError(422, "Scheduled videos must be set to private until YouTube publishes them");
+      }
+    }
+
+    const before = {
+      privacyStatus: video.privacyStatus,
+      publishAt: video.publishAt,
+      madeForKids: video.madeForKids,
+    };
+    const after = {
+      privacyStatus: body.privacyStatus,
+      publishAt,
+      madeForKids: body.madeForKids ?? video.madeForKids,
+    };
+
+    const history = await prisma.optimizationHistory.create({
+      data: {
+        userId: req.user!.id,
+        videoId: video.id,
+        operation: "update_status",
+        beforeValue: before as object,
+        afterValue: after as object,
+        status: "pending",
+      },
+    });
+
+    try {
+      const response = await updateVideoStatus(video.channel.connectionId, video.youtubeId, {
+        privacyStatus: body.privacyStatus,
+        publishAt,
+        madeForKids: body.madeForKids,
+      });
+      await prisma.$transaction([
+        prisma.optimizationHistory.update({
+          where: { id: history.id },
+          data: { status: "success", youtubeResponse: response as object },
+        }),
+        prisma.youTubeVideo.update({
+          where: { id: video.id },
+          data: {
+            privacyStatus: body.privacyStatus,
+            publishAt,
+            ...(body.madeForKids !== undefined ? { madeForKids: body.madeForKids } : {}),
+            statusSyncedAt: new Date(),
+          },
+        }),
+      ]);
+      await audit("video.status_updated", {
+        userId: req.user!.id,
+        metadata: { videoId: video.id, youtubeId: video.youtubeId, after },
+        ipAddress: req.ip,
+      });
+      res.json({ ok: true, historyId: history.id, privacyStatus: body.privacyStatus, publishAt });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "YouTube update failed";
+      await prisma.optimizationHistory.update({
+        where: { id: history.id },
+        data: { status: "failed", error: message },
+      });
+      throw new HttpError(502, `YouTube rejected the visibility change: ${message}`);
+    }
+  }),
+);
+
+/** Permanently delete a video from YouTube and TubeIQ. Requires explicit approval. */
+router.delete(
+  "/:id",
+  requireAuth,
+  requireVerified,
+  validate(z.object({ approved: z.literal(true) })),
+  asyncHandler(async (req, res) => {
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: req.params.id, channel: { userId: req.user!.id } },
+      include: { channel: true },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    const history = await prisma.optimizationHistory.create({
+      data: {
+        userId: req.user!.id,
+        videoId: video.id,
+        operation: "delete_video",
+        beforeValue: { title: video.title, youtubeId: video.youtubeId } as object,
+        status: "pending",
+      },
+    });
+
+    try {
+      await deleteVideo(video.channel.connectionId, video.youtubeId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "YouTube delete failed";
+      await prisma.optimizationHistory.update({
+        where: { id: history.id },
+        data: { status: "failed", error: message },
+      });
+      throw new HttpError(502, `YouTube rejected the delete: ${message}`);
+    }
+
+    await prisma.$transaction([
+      prisma.optimizationHistory.update({
+        where: { id: history.id },
+        data: { status: "success", youtubeResponse: { ok: true } },
+      }),
+      prisma.youTubeVideo.delete({ where: { id: video.id } }),
+      prisma.youTubeChannel.update({
+        where: { id: video.channelId },
+        data: { videoCount: Math.max(0, video.channel.videoCount - 1) },
+      }),
+    ]);
+
+    await audit("video.deleted", {
+      userId: req.user!.id,
+      metadata: { videoId: video.id, youtubeId: video.youtubeId, title: video.title },
+      ipAddress: req.ip,
+    });
+    res.json({ ok: true });
+  }),
+);
+
+/** List comments for a video (fetched live from YouTube). */
+router.get(
+  "/:id/comments",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: req.params.id, channel: { userId: req.user!.id } },
+      include: { channel: true },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    const maxResults = Math.min(100, Math.max(1, Number(req.query.maxResults ?? 50) || 50));
+    const pageToken = typeof req.query.pageToken === "string" ? req.query.pageToken : undefined;
+    const order = req.query.order === "relevance" ? "relevance" : "time";
+
+    try {
+      const result = await fetchVideoComments(video.channel.connectionId, video.youtubeId, {
+        maxResults,
+        pageToken,
+        order,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not load comments";
+      throw new HttpError(502, `YouTube could not load comments: ${message}`);
+    }
+  }),
+);
+
+/** AI reply suggestions for a viewer comment. */
+router.post(
+  "/:id/comments/:commentId/reply-suggestions",
+  requireAuth,
+  requireVerified,
+  aiLimiter,
+  validate(
+    z.object({
+      commentText: z.string().trim().min(1).max(4000),
+      commentAuthor: z.string().max(120).optional(),
+      tone: z.enum(["friendly", "professional", "witty", "helpful", "concise"]).optional(),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: req.params.id, channel: { userId: req.user!.id } },
+      include: { channel: true },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    const result = await ai.generateCommentReplies(req.user!.id, {
+      comment: req.body.commentText,
+      author: req.body.commentAuthor,
+      videoTitle: video.title,
+      channelTitle: video.channel.title,
+      tone: req.body.tone,
+    });
+    res.json(result);
+  }),
+);
+
+/** Post an approved reply to a YouTube comment. */
+router.post(
+  "/:id/comments/:commentId/reply",
+  requireAuth,
+  requireVerified,
+  validate(
+    z.object({
+      text: z.string().trim().min(1).max(5000),
+      approved: z.literal(true),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: req.params.id, channel: { userId: req.user!.id } },
+      include: { channel: true },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    try {
+      const reply = await replyToComment(
+        video.channel.connectionId,
+        req.params.commentId,
+        req.body.text,
+      );
+      await audit("youtube.comment_reply", {
+        userId: req.user!.id,
+        metadata: { videoId: video.id, commentId: req.params.commentId },
+        ipAddress: req.ip,
+      });
+      res.json({ ok: true, reply });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "YouTube rejected the reply";
+      throw new HttpError(502, `YouTube rejected the reply: ${message}`);
     }
   }),
 );

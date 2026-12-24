@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useSearchParams, Link } from "react-router-dom";
 import { toast } from "sonner";
-import { Youtube, Plus, Trash2, RefreshCw, ExternalLink } from "lucide-react";
+import { Youtube, Plus, Trash2, RefreshCw, ExternalLink, SlidersHorizontal } from "lucide-react";
 import { api, apiErrorMessage, startYouTubeOAuth } from "@/lib/api";
 import { useChannels } from "@/hooks/useChannels";
 import { Button } from "@/components/ui/button";
@@ -94,7 +94,10 @@ export default function ConnectedChannels() {
           <h1 className="text-2xl font-bold text-white">Connected Channels</h1>
           <p className="mt-1 text-sm text-muted-foreground">Manage Google connections and channel sync.</p>
         </div>
-        <Button variant="gradient" loading={busy} onClick={connect}><Plus size={16} /> Connect YouTube</Button>
+        <div className="flex items-center gap-2">
+          <Link to="/channel-settings"><Button variant="outline"><SlidersHorizontal size={16} /> Channel settings</Button></Link>
+          <Button variant="gradient" loading={busy} onClick={connect}><Plus size={16} /> Connect YouTube</Button>
+        </div>
       </div>
 
       {connections.length === 0 ? (
@@ -130,6 +133,7 @@ export default function ConnectedChannels() {
                     </div>
                     <Badge variant={ch.syncStatus === "error" ? "danger" : ch.syncStatus === "syncing" ? "warning" : "success"}>{ch.syncStatus}</Badge>
                     <Button size="sm" variant="outline" onClick={() => sync(ch.id)}><RefreshCw size={14} /> Sync</Button>
+                    <Link to="/channel-settings"><Button size="sm" variant="outline"><SlidersHorizontal size={14} /> Settings</Button></Link>
                     <Link to="/analyzer"><Button size="sm" variant="ghost"><ExternalLink size={14} /> Analyze</Button></Link>
                   </div>
                 ))}
@@ -143,7 +147,7 @@ export default function ConnectedChannels() {
       <Card>
         <CardTitle>Permissions requested</CardTitle>
         <CardDescription className="mt-1">
-          TubeIQ requests read access to your channel/videos, YouTube Analytics, and edit access for metadata and thumbnails. You can revoke access anytime.
+          TubeIQ requests read access to your channel/videos, YouTube Analytics, and edit access for metadata, thumbnails, visibility/scheduling, comments replies and channel settings. Every change requires your approval, and you can revoke access anytime.
         </CardDescription>
       </Card>
     </div>

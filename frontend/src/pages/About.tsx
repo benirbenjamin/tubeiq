@@ -3,6 +3,7 @@ import { BarChart3, Image, Sparkles, Search, ShieldCheck, LifeBuoy } from "lucid
 import { LegalShell } from "@/components/LegalShell";
 import { SupportTicketForm } from "@/components/SupportTicketForm";
 import { Card, CardTitle, CardDescription } from "@/components/ui/card";
+import { useSeo } from "@/lib/seo";
 
 const features = [
   { icon: BarChart3, title: "Channel health score", text: "A transparent 0–100 score across SEO, titles, thumbnails, retention and more." },
@@ -13,6 +14,13 @@ const features = [
 ];
 
 export default function About() {
+  useSeo({
+    title: "About TubeIQ — AI YouTube SEO, Growth & Optimization Tool",
+    description:
+      "Learn how TubeIQ works: an AI-powered YouTube SEO and growth platform and a vidIQ and TubeBuddy alternative for channel analysis, keyword optimization, thumbnails, competitor research and content planning.",
+    path: "/about",
+  });
+
   return (
     <LegalShell
       title="About TubeIQ"
@@ -22,6 +30,12 @@ export default function About() {
         TubeIQ helps creators understand how their channel is performing and what to do next. Connect
         your YouTube channel through official Google OAuth, let TubeIQ analyze your real videos and
         analytics, and receive concrete, prioritized recommendations you can approve and apply.
+      </p>
+
+      <p>
+        If you are comparing YouTube growth tools such as vidIQ or TubeBuddy, TubeIQ combines AI channel
+        analysis, YouTube SEO generation (titles, descriptions, keywords and tags), AI thumbnail creation,
+        competitor analysis, analytics and content planning in one secure dashboard.
       </p>
 
       <div className="grid gap-4 sm:grid-cols-2">
@@ -69,7 +83,8 @@ export default function About() {
       </Card>
 
       <p className="text-xs text-muted-foreground">
-        See also our <Link to="/terms" className="text-primary hover:underline">Terms</Link> and{" "}
+        See also our <Link to="/terms" className="text-primary hover:underline">Terms</Link>,{" "}
+        <Link to="/privacy" className="text-primary hover:underline">Privacy Policy</Link> and{" "}
         <Link to="/disclaimer" className="text-primary hover:underline">Disclaimer</Link>.
       </p>
     </LegalShell>
