@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Users, DollarSign, Activity, Shield, RefreshCw, Ticket } from "lucide-react";
+import { Users, DollarSign, Activity, Shield, RefreshCw, Ticket, CheckCircle2, XCircle } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle, CardDescription } from "@/components/ui/card";
@@ -24,7 +24,33 @@ interface AdminUser {
   status: string;
   emailVerified: boolean;
   createdAt: string;
-  subscription?: { tier: string; aiCreditsUsed: number; purchasedCredits?: number } | null;
+  subscription?: {
+    tier: string;
+    status?: string;
+    aiCreditsUsed: number;
+    purchasedCredits?: number;
+    monthlyCredits?: number;
+    remaining?: number;
+    aiCreditsReset?: string;
+    currentPeriodEnd?: string | null;
+  } | null;
+}
+interface PaymentOrder {
+  id: string;
+  reference: string;
+  purpose: string;
+  tier?: string | null;
+  credits: number;
+  amountUsd: number;
+  amountRwf: number;
+  currency: string;
+  status: string;
+  providerTransactionId?: string | null;
+  checkoutUrl?: string | null;
+  metadata?: Record<string, unknown> | null;
+  paidAt?: string | null;
+  createdAt: string;
+  user?: { id: string; email: string; fullName?: string } | null;
 }
 interface Plan {
   id: string;
@@ -79,6 +105,7 @@ export default function Admin() {
   } | null>(null);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [paymentSettings, setPaymentSettings] = useState<PaymentSettings | null>(null);
+  const [orders, setOrders] = useState<PaymentOrder[]>([]);
   const [logs, setLogs] = useState<
     Array<{ id: string; action: string; createdAt: string; user?: { email: string } | null }>
   >([]);
@@ -94,7 +121,12 @@ export default function Admin() {
       if (tab === "usage") setUsage((await api.get("/admin/ai-usage")).data);
       if (tab === "tickets") setTickets((await api.get("/admin/tickets")).data.tickets);
       if (tab === "payments") {
-        setPaymentSettings((await api.get("/admin/payment-settings")).data.settings);
+        const [settingsRes, ordersRes] = await Promise.all([
+          api.get("/admin/payment-settings"),
+          api.get("/admin/payments"),
+        ]);
+        setPaymentSettings(settingsRes.data.settings);
+        setOrders(ordersRes.data.orders ?? []);
       }
       if (tab === "logs") setLogs((await api.get("/admin/audit")).data.logs);
     } catch (err) {
@@ -205,36 +237,20 @@ export default function Admin() {
             <Button variant="outline" onClick={load}>Search</Button>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-sm">
+            <table className="w-full min-w-[900px] text-sm">
               <thead>
                 <tr className="border-b border-border text-left text-xs uppercase text-muted-foreground">
                   <th className="py-2">User</th>
                   <th className="py-2">Plan</th>
-                  <th className="py-2">Role</th>
-                  <th className="py-2">Status</th>
+                  <th className="py-2">AI credits</th>
+                  <th className="py-2">Role / Status</th>
                   <th className="py-2">Joined</th>
                   <th />
                 </tr>
               </thead>
               <tbody>
                 {users.map((u) => (
-                  <tr key={u.id} className="border-b border-border/60">
-                    <td className="py-2">
-                      <p className="text-white">{u.fullName}</p>
-                      <p className="text-xs text-muted-foreground">{u.email}</p>
-                    </td>
-                    <td className="py-2"><Badge variant="purple">{u.subscription?.tier ?? "FREE"}</Badge></td>
-                    <td className="py-2">{u.role}</td>
-                    <td className="py-2">
-                      <Badge variant={u.status === "active" ? "success" : "danger"}>{u.status}</Badge>
-                    </td>
-                    <td className="py-2 text-xs text-muted-foreground">{formatDate(u.createdAt)}</td>
-                    <td className="py-2 text-right">
-                      <Button size="sm" variant="ghost" onClick={() => toggleUser(u)}>
-                        {u.status === "active" ? "Suspend" : "Activate"}
-                      </Button>
-                    </td>
-                  </tr>
+                  <UserAdminRow key={u.id} user={u} onSaved={load} onToggleStatus={() => toggleUser(u)} />
                 ))}
               </tbody>
             </table>
@@ -356,7 +372,10 @@ export default function Admin() {
           </div>
         </Card>
       ) : tab === "payments" && paymentSettings ? (
-        <PaymentSettingsCard initial={paymentSettings} onSaved={setPaymentSettings} />
+        <div className="space-y-5">
+          <PaymentOrdersCard orders={orders} onChanged={load} />
+          <PaymentSettingsCard initial={paymentSettings} onSaved={setPaymentSettings} />
+        </div>
       ) : tab === "logs" ? (
         <Card>
           <CardTitle>Audit log</CardTitle>
@@ -393,6 +412,277 @@ function Metric({
           <p className="mt-1 text-2xl font-bold text-white">{value}</p>
         </div>
         <div className="rounded-xl bg-primary/10 p-2 text-primary">{icon}</div>
+      </div>
+    </Card>
+  );
+}
+
+function UserAdminRow({
+  user,
+  onSaved,
+  onToggleStatus,
+}: {
+  user: AdminUser;
+  onSaved: () => void;
+  onToggleStatus: () => void;
+}) {
+  const [plan, setPlan] = useState(user.subscription?.tier ?? "FREE");
+  const [credits, setCredits] = useState("");
+  const [planBusy, setPlanBusy] = useState(false);
+  const [creditsBusy, setCreditsBusy] = useState(false);
+
+  useEffect(() => {
+    setPlan(user.subscription?.tier ?? "FREE");
+  }, [user.subscription?.tier]);
+
+  async function changePlan() {
+    const current = user.subscription?.tier ?? "FREE";
+    if (plan === current) {
+      toast.message(`Plan is already ${plan}`);
+      return;
+    }
+    if (!confirm(`Change ${user.email} from ${current} to ${plan}?\n\nThis updates their plan manually right away.`)) return;
+    setPlanBusy(true);
+    try {
+      await api.patch(`/admin/users/${user.id}/plan`, { tier: plan });
+      toast.success(`Plan changed to ${plan}`);
+      onSaved();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setPlanBusy(false);
+    }
+  }
+
+  async function addCredits() {
+    const amount = Number(credits);
+    if (!Number.isFinite(amount) || amount < 1 || !Number.isInteger(amount)) {
+      toast.error("Enter a whole number of credits (1 or more)");
+      return;
+    }
+    if (!confirm(`Add ${amount} AI credits to ${user.email}?`)) return;
+    setCreditsBusy(true);
+    try {
+      await api.post(`/admin/users/${user.id}/credits`, { credits: amount });
+      toast.success(`${amount} credits added`);
+      setCredits("");
+      onSaved();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setCreditsBusy(false);
+    }
+  }
+
+  const sub = user.subscription;
+  return (
+    <tr className="border-b border-border/60 align-top">
+      <td className="py-3 pr-3">
+        <p className="text-white">{user.fullName}</p>
+        <p className="text-xs text-muted-foreground">{user.email}</p>
+      </td>
+      <td className="py-3 pr-3">
+        <Badge variant="purple">{sub?.tier ?? "FREE"}</Badge>
+        <div className="mt-2 flex items-center gap-1">
+          <Select value={plan} onChange={(e) => setPlan(e.target.value)} className="h-8 w-28 text-xs">
+            <option value="FREE">FREE</option>
+            <option value="PRO">PRO</option>
+            <option value="BUSINESS">BUSINESS</option>
+          </Select>
+          <Button size="sm" variant="outline" loading={planBusy} onClick={() => void changePlan()}>
+            Set
+          </Button>
+        </div>
+      </td>
+      <td className="py-3 pr-3">
+        <p className="text-xs text-white">{sub?.remaining ?? 0} remaining</p>
+        <p className="text-[11px] text-muted-foreground">
+          Used {sub?.aiCreditsUsed ?? 0} · Purchased {sub?.purchasedCredits ?? 0}
+          {typeof sub?.monthlyCredits === "number" ? ` · Plan ${sub.monthlyCredits}/mo` : ""}
+        </p>
+        <div className="mt-2 flex items-center gap-1">
+          <Input
+            type="number"
+            min={1}
+            step={1}
+            placeholder="Credits"
+            value={credits}
+            onChange={(e) => setCredits(e.target.value)}
+            className="h-8 w-24 text-xs"
+          />
+          <Button size="sm" variant="outline" loading={creditsBusy} onClick={() => void addCredits()}>
+            Add
+          </Button>
+        </div>
+      </td>
+      <td className="py-3 pr-3">
+        <p className="text-xs text-muted-foreground">{user.role}</p>
+        <Badge variant={user.status === "active" ? "success" : "danger"} className="mt-1">
+          {user.status}
+        </Badge>
+      </td>
+      <td className="py-3 pr-3 text-xs text-muted-foreground">{formatDate(user.createdAt)}</td>
+      <td className="py-3 text-right">
+        <Button size="sm" variant="ghost" onClick={onToggleStatus}>
+          {user.status === "active" ? "Suspend" : "Activate"}
+        </Button>
+      </td>
+    </tr>
+  );
+}
+
+function PaymentOrdersCard({ orders, onChanged }: { orders: PaymentOrder[]; onChanged: () => void }) {
+  const [filter, setFilter] = useState("all");
+  const [busy, setBusy] = useState<string | null>(null);
+  const filtered = filter === "all" ? orders : orders.filter((o) => o.status === filter);
+  const pending = orders.filter((o) => o.status === "pending").length;
+  const paid = orders.filter((o) => o.status === "paid").length;
+  const failed = orders.filter((o) => o.status === "failed").length;
+
+  async function approve(order: PaymentOrder) {
+    const grant =
+      order.purpose === "credits"
+        ? `${order.credits} AI credits`
+        : `${order.tier ?? "paid"} plan`;
+    if (!confirm(`Approve payment ${order.reference}?\n\nThis will grant ${grant} to ${order.user?.email ?? "the user"} immediately.`)) return;
+    setBusy(order.id);
+    try {
+      await api.post(`/admin/payments/${order.id}/approve`, { approved: true });
+      toast.success("Payment approved — credits/plan applied");
+      onChanged();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function reject(order: PaymentOrder) {
+    const reason = window.prompt(`Reason for rejecting ${order.reference} (optional):`, "");
+    if (reason === null) return;
+    setBusy(order.id);
+    try {
+      await api.post(`/admin/payments/${order.id}/reject`, { reason });
+      toast.success("Payment rejected");
+      onChanged();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <CardTitle>Payment orders &amp; manual approval</CardTitle>
+          <CardDescription className="mt-1">
+            Review payments and approve them manually to grant credits or activate plans.
+          </CardDescription>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <Badge variant="warning">{pending} pending</Badge>
+          <Badge variant="success">{paid} paid</Badge>
+          <Badge variant="danger">{failed} failed</Badge>
+        </div>
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <label className="text-xs text-muted-foreground" htmlFor="order-filter">Filter</label>
+        <Select id="order-filter" value={filter} onChange={(e) => setFilter(e.target.value)} className="w-36">
+          <option value="all">All statuses</option>
+          <option value="pending">Pending</option>
+          <option value="paid">Paid</option>
+          <option value="failed">Failed</option>
+          <option value="canceled">Canceled</option>
+        </Select>
+      </div>
+
+      <div className="mt-4 overflow-x-auto">
+        {filtered.length === 0 ? (
+          <p className="py-4 text-sm text-muted-foreground">No payment orders found.</p>
+        ) : (
+          <table className="w-full min-w-[820px] text-sm">
+            <thead>
+              <tr className="border-b border-border text-left text-xs uppercase text-muted-foreground">
+                <th className="py-2">Reference</th>
+                <th className="py-2">User</th>
+                <th className="py-2">Purpose</th>
+                <th className="py-2">Amount</th>
+                <th className="py-2">Status</th>
+                <th className="py-2">Created</th>
+                <th className="py-2 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((o) => (
+                <tr key={o.id} className="border-b border-border/60 align-top">
+                  <td className="py-3 pr-3">
+                    <p className="font-mono text-xs text-white">{o.reference}</p>
+                    {o.providerTransactionId && (
+                      <p className="text-[11px] text-muted-foreground">tx: {o.providerTransactionId}</p>
+                    )}
+                  </td>
+                  <td className="py-3 pr-3">
+                    <p className="text-xs text-white">{o.user?.fullName ?? "—"}</p>
+                    <p className="text-[11px] text-muted-foreground">{o.user?.email ?? "—"}</p>
+                  </td>
+                  <td className="py-3 pr-3 text-xs text-foreground/85">
+                    {o.purpose === "credits" ? `${o.credits} credits` : `${o.tier ?? "—"} plan`}
+                  </td>
+                  <td className="py-3 pr-3 text-xs text-foreground/85">
+                    <p className="text-white">${o.amountUsd.toFixed(2)}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {Math.round(o.amountRwf).toLocaleString()} {o.currency}
+                    </p>
+                  </td>
+                  <td className="py-3 pr-3">
+                    <Badge
+                      variant={
+                        o.status === "paid"
+                          ? "success"
+                          : o.status === "pending"
+                            ? "warning"
+                            : o.status === "failed"
+                              ? "danger"
+                              : "outline"
+                      }
+                    >
+                      {o.status}
+                    </Badge>
+                    {o.paidAt && <p className="mt-1 text-[11px] text-muted-foreground">{formatDate(o.paidAt)}</p>}
+                  </td>
+                  <td className="py-3 pr-3 text-xs text-muted-foreground">{formatDate(o.createdAt)}</td>
+                  <td className="py-3 text-right">
+                    <div className="flex flex-wrap justify-end gap-1">
+                      {o.status !== "paid" && (
+                        <Button
+                          size="sm"
+                          variant="gradient"
+                          loading={busy === o.id}
+                          onClick={() => void approve(o)}
+                        >
+                          <CheckCircle2 size={13} /> Approve
+                        </Button>
+                      )}
+                      {o.status === "pending" && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          loading={busy === o.id}
+                          onClick={() => void reject(o)}
+                        >
+                          <XCircle size={13} /> Reject
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </Card>
   );
