@@ -165,11 +165,11 @@ router.post(
       throw new HttpError(422, "YouTube connection is revoked. Reconnect the channel before applying changes.");
     }
 
-    const { audit } = await loadChannelAudit(channel.id);
+    const { audit: channelAudit } = await loadChannelAudit(channel.id);
     const dbVideos = await prisma.youTubeVideo.findMany({ where: { channelId: channel.id } });
     const videoMap = new Map(dbVideos.map((v) => [v.id, v]));
 
-    const flagged = audit.videoAudits
+    const flagged = channelAudit.videoAudits
       .filter((a) => a.issues.length > 0 || a.score < 70)
       .sort((a, b) => a.score - b.score)
       .slice(0, 6);
@@ -195,17 +195,27 @@ router.post(
       });
     }
 
-    let fixes: Awaited<ReturnType<typeof ai.generateAuditFixes>> | null = null;
+    type AuditFixes = {
+      channel: { title: string; description: string; keywords: string[] };
+      videos: Array<{
+        videoId: string;
+        title: string;
+        description: string;
+        tags: string[];
+        changesSummary: string[];
+      }>;
+    };
+    let fixes: AuditFixes | null = null;
     let usedAi = false;
     let aiError: string | null = null;
     try {
       fixes = await ai.generateAuditFixes(req.user!.id, await buildChannelContext(channel.id), {
         channelAudit: {
-          overallContentScore: audit.overallContentScore,
-          monetization: audit.monetization,
-          reusedContent: audit.reusedContent,
-          contentStrategy: audit.contentStrategy,
-          coreIssues: audit.coreIssues.slice(0, 8),
+          overallContentScore: channelAudit.overallContentScore,
+          monetization: channelAudit.monetization,
+          reusedContent: channelAudit.reusedContent,
+          contentStrategy: channelAudit.contentStrategy,
+          coreIssues: channelAudit.coreIssues.slice(0, 8),
         },
         videos: videosInput,
       });
