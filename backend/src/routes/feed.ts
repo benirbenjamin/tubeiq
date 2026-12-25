@@ -48,7 +48,7 @@ router.post(
     }),
   ),
   asyncHandler(async (req, res) => {
-    const { channelId, target, videoId } = req.body as {
+    const { channelId, target, videoId, keywords } = req.body as {
       channelId: string;
       keywords: string[];
       target: "video_tags" | "channel_keywords";
@@ -63,8 +63,8 @@ router.post(
       throw new HttpError(422, "YouTube connection is revoked. Reconnect your channel first.");
     }
 
-    const requested = Array.from(
-      new Set(req.body.keywords.map((k: string) => k.trim()).filter(Boolean)),
+    const requested: string[] = Array.from(
+      new Set(keywords.map((k) => k.trim()).filter(Boolean)),
     );
 
     if (target === "video_tags") {
@@ -74,7 +74,7 @@ router.post(
       });
       if (!video) throw new HttpError(404, "Video not found");
 
-      const clean = requested
+      const clean: string[] = requested
         .map((k) => k.toLowerCase())
         .filter((k) => k.length <= 30);
       if (!clean.length) {
