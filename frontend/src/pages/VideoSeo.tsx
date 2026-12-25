@@ -1,14 +1,21 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Sparkles, Copy, Check, Send } from "lucide-react";
+import { Sparkles, Copy, Check, Send, TrendingUp } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { useChannels } from "@/hooks/useChannels";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle, CardDescription } from "@/components/ui/card";
 import { Select, Textarea, Input } from "@/components/ui/input";
 import { Badge, EmptyState, Spinner } from "@/components/ui/misc";
+import { formatNumber } from "@/lib/utils";
 
 interface VideoOption { id: string; title: string }
+
+interface TrendingKeywordLite {
+  keyword: string;
+  searchVolume: number;
+  opportunityScore?: number;
+}
 
 interface DescriptionScore {
   score: number;
@@ -35,6 +42,7 @@ export default function VideoSeo() {
   const [editableTitle, setEditableTitle] = useState("");
   const [editableDesc, setEditableDesc] = useState("");
   const [editableTags, setEditableTags] = useState("");
+  const [trending, setTrending] = useState<TrendingKeywordLite[]>([]);
   const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
@@ -46,6 +54,21 @@ export default function VideoSeo() {
         if (data.videos[0]) setVideoId(data.videos[0].id);
       } catch (err) {
         toast.error(apiErrorMessage(err));
+      }
+    })();
+  }, [activeId]);
+
+  useEffect(() => {
+    if (!activeId) return;
+    setTrending([]);
+    (async () => {
+      try {
+        const { data } = await api.get("/feed/keywords", {
+          params: { channelId: activeId, limit: 10 },
+        });
+        setTrending(data.keywords ?? []);
+      } catch {
+        /* trending feed is optional here */
       }
     })();
   }, [activeId]);
@@ -69,6 +92,7 @@ export default function VideoSeo() {
         setKeywords(data.keywords);
         setTags(data.tags);
         setEditableTags(data.tags.join(", "));
+        if (Array.isArray(data.trending) && data.trending.length) setTrending(data.trending);
       }
       toast.success("Generated with AI");
     } catch (err) {
@@ -106,6 +130,27 @@ export default function VideoSeo() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function mergeTags(...extras: string[]) {
+    return Array.from(
+      new Set([
+        ...editableTags.split(",").map((t) => t.trim()).filter(Boolean),
+        ...extras.map((e) => e.trim()).filter(Boolean),
+      ]),
+    ).slice(0, 15);
+  }
+
+  function addTrendingToTags(keyword: string) {
+    const next = mergeTags(keyword);
+    setEditableTags(next.join(", "));
+    toast.success(`Added "${keyword}" to tags`);
+  }
+
+  async function applyTrendingKeyword(keyword: string) {
+    const next = mergeTags(keyword);
+    setEditableTags(next.join(", "));
+    await apply({ tags: next });
   }
 
   function copy(text: string) {
@@ -257,6 +302,46 @@ export default function VideoSeo() {
         <Card>
           <CardTitle>Keywords & tags</CardTitle>
           <CardDescription>Search intent and relevance per keyword.</CardDescription>
+          {trending.length > 0 && (
+            <div className="mt-4 rounded-xl border border-primary/30 bg-primary/10 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-semibold text-white">Trending keywords for your channel</p>
+                  <p className="text-xs text-muted-foreground">
+                    Estimated search demand from recent YouTube signals. Add to tags or apply directly to this video.
+                  </p>
+                </div>
+                <Badge variant="purple">
+                  <TrendingUp size={12} className="mr-1" /> Trending
+                </Badge>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {trending.map((k) => (
+                  <div
+                    key={k.keyword}
+                    className="flex items-center gap-2 rounded-lg border border-border bg-background/50 px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="font-medium text-white">{k.keyword}</span>
+                    <span className="text-muted-foreground">{formatNumber(k.searchVolume)}/mo</span>
+                    <button
+                      type="button"
+                      onClick={() => addTrendingToTags(k.keyword)}
+                      className="text-primary hover:underline"
+                    >
+                      + Add
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void applyTrendingKeyword(k.keyword)}
+                      className="text-emerald-300 hover:underline"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {keywords.length === 0 ? (
             <p className="mt-4 text-sm text-muted-foreground">Generate to see keyword suggestions.</p>
           ) : (

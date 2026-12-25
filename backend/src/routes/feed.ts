@@ -1,0 +1,169 @@
+import { Router } from "express";
+import { z } from "zod";
+import { prisma } from "../lib/prisma.js";
+import { asyncHandler, HttpError } from "../middleware/error.js";
+import { requireAuth, requireVerified } from "../middleware/auth.js";
+import { validate } from "../middleware/validate.js";
+import { audit } from "../services/audit.js";
+import { parseKeywordList } from "../lib/keywords.js";
+import { loadTrendingKeywords } from "../services/trendingKeywords.js";
+import { updateChannelMetadata, updateVideoMetadata } from "../services/youtube.js";
+
+const router = Router();
+
+/** Trending keywords feed for a channel (estimated search volume + demand signals). */
+router.get(
+  "/keywords",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const channelId = String(req.query.channelId ?? "");
+    if (!channelId) throw new HttpError(422, "channelId is required");
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: channelId, userId: req.user!.id },
+      select: { id: true },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+
+    const limit = Math.min(50, Math.max(5, Number(req.query.limit ?? 25) || 25));
+    const result = await loadTrendingKeywords(channel.id, limit);
+    res.json(result);
+  }),
+);
+
+/** Apply trending/suggested keywords to a video's tags or to channel keywords. */
+router.post(
+  "/apply",
+  requireAuth,
+  requireVerified,
+  validate(
+    z.object({
+      channelId: z.string().min(1),
+      keywords: z
+        .array(z.string().trim().min(1).max(80))
+        .min(1)
+        .max(15),
+      target: z.enum(["video_tags", "channel_keywords"]),
+      videoId: z.string().min(1).optional(),
+      approved: z.literal(true),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const { channelId, target, videoId } = req.body as {
+      channelId: string;
+      keywords: string[];
+      target: "video_tags" | "channel_keywords";
+      videoId?: string;
+    };
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: channelId, userId: req.user!.id },
+      include: { connection: true },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+    if (channel.connection.revoked) {
+      throw new HttpError(422, "YouTube connection is revoked. Reconnect your channel first.");
+    }
+
+    const requested = Array.from(
+      new Set(req.body.keywords.map((k: string) => k.trim()).filter(Boolean)),
+    );
+
+    if (target === "video_tags") {
+      if (!videoId) throw new HttpError(422, "videoId is required to apply keywords to a video");
+      const video = await prisma.youTubeVideo.findFirst({
+        where: { id: videoId, channelId: channel.id },
+      });
+      if (!video) throw new HttpError(404, "Video not found");
+
+      const clean = requested
+        .map((k) => k.toLowerCase())
+        .filter((k) => k.length <= 30);
+      if (!clean.length) {
+        throw new HttpError(422, "Video tags must be 30 characters or fewer.");
+      }
+
+      const merged = Array.from(
+        new Set([...clean, ...video.tags.map((t) => t.trim()).filter(Boolean)]),
+      ).slice(0, 15);
+      if (JSON.stringify(merged) === JSON.stringify(video.tags)) {
+        return res.json({ ok: true, unchanged: true, tags: merged });
+      }
+
+      const history = await prisma.optimizationHistory.create({
+        data: {
+          userId: req.user!.id,
+          videoId: video.id,
+          operation: "apply_trending_keywords",
+          beforeValue: { tags: video.tags } as object,
+          afterValue: { tags: merged } as object,
+          status: "pending",
+        },
+      });
+
+      try {
+        await updateVideoMetadata(channel.connectionId, video.youtubeId, { tags: merged });
+        await prisma.$transaction([
+          prisma.optimizationHistory.update({
+            where: { id: history.id },
+            data: { status: "success", youtubeResponse: { ok: true } },
+          }),
+          prisma.youTubeVideo.update({
+            where: { id: video.id },
+            data: { tags: merged, optimizationStatus: "optimized" },
+          }),
+        ]);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "YouTube update failed";
+        await prisma.optimizationHistory.update({
+          where: { id: history.id },
+          data: { status: "failed", error: message },
+        });
+        throw new HttpError(502, `YouTube rejected the tag update: ${message}`);
+      }
+
+      await audit("feed.keywords_applied", {
+        userId: req.user!.id,
+        metadata: {
+          channelId: channel.id,
+          videoId: video.id,
+          target,
+          keywords: clean,
+        },
+        ipAddress: req.ip,
+      });
+
+      return res.json({ ok: true, tags: merged, videoId: video.id });
+    }
+
+    // Channel-wide keywords
+    const existing = parseKeywordList(channel.keywords ?? "");
+    const mergedList = parseKeywordList([...requested, ...existing].join(", "));
+    if (!mergedList.length) throw new HttpError(422, "No valid keywords to apply.");
+    const keywordString = mergedList.join(", ");
+    if (keywordString === (channel.keywords ?? "")) {
+      return res.json({ ok: true, unchanged: true, keywords: mergedList });
+    }
+
+    try {
+      await updateChannelMetadata(channel.connectionId, channel.youtubeId, {
+        keywords: mergedList,
+      });
+      await prisma.youTubeChannel.update({
+        where: { id: channel.id },
+        data: { keywords: keywordString },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "YouTube update failed";
+      throw new HttpError(502, `YouTube rejected the channel keyword update: ${message}`);
+    }
+
+    await audit("feed.keywords_applied", {
+      userId: req.user!.id,
+      metadata: { channelId: channel.id, target, keywords: mergedList },
+      ipAddress: req.ip,
+    });
+
+    res.json({ ok: true, keywords: mergedList, keywordString });
+  }),
+);
+
+export default router;

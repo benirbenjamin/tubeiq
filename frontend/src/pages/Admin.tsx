@@ -766,6 +766,19 @@ function PaymentSettingsCard({
   });
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    setForm((f) => ({
+      ...f,
+      baseUrl: initial.baseUrl,
+      currency: initial.currency,
+      usdToRwfRate: initial.usdToRwfRate,
+      creditsPerUsd: initial.creditsPerUsd,
+      minCreditPurchaseUsd: initial.minCreditPurchaseUsd,
+      maxCreditPurchaseUsd: initial.maxCreditPurchaseUsd,
+      enabled: initial.enabled,
+    }));
+  }, [initial]);
+
   const webhookUrl =
     typeof window !== "undefined"
       ? `${window.location.origin}/api/billing/webhook/benixpay`
@@ -789,7 +802,11 @@ function PaymentSettingsCard({
       const { data } = await api.put("/admin/payment-settings", payload);
       onSaved(data.settings);
       setForm((f) => ({ ...f, secretKey: "", webhookSecret: "" }));
-      toast.success("Payment settings saved");
+      toast.success(
+        `Saved. API key: ${data.settings.hasSecretKey ? "saved" : "not set"} · Webhook secret: ${
+          data.settings.hasWebhookSecret ? "saved" : "not set (manual approval still works)"
+        }`,
+      );
     } catch (err) {
       toast.error(apiErrorMessage(err));
     } finally {
@@ -806,9 +823,17 @@ function PaymentSettingsCard({
             Credentials are stored encrypted and never sent back to the browser.
           </CardDescription>
         </div>
-        <Badge variant={initial.enabled ? "success" : "warning"}>
-          {initial.enabled ? "Payments enabled" : "Payments not configured"}
-        </Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={initial.hasSecretKey ? "success" : "outline"}>
+            API key {initial.hasSecretKey ? "saved" : "not set"}
+          </Badge>
+          <Badge variant={initial.hasWebhookSecret ? "success" : "outline"}>
+            Webhook {initial.hasWebhookSecret ? "saved" : "not set"}
+          </Badge>
+          <Badge variant={initial.enabled ? "success" : "warning"}>
+            {initial.enabled ? "Payments enabled" : "Payments not configured"}
+          </Badge>
+        </div>
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">

@@ -10,6 +10,8 @@ import { aiLimiter } from "../middleware/rateLimit.js";
 import { computeDescriptionScore } from "../services/contentAudit.js";
 import { loadChannelAudit } from "../services/channelAudit.js";
 import { activeTextModelName } from "../services/openai.js";
+import { loadTrendingKeywords } from "../services/trendingKeywords.js";
+import { logger } from "../lib/logger.js";
 
 const router = Router();
 
@@ -153,12 +155,24 @@ router.post(
   validate(z.object({ videoId: z.string().min(1) })),
   asyncHandler(async (req, res) => {
     const video = await ownedVideo(req.user!.id, req.body.videoId);
+    let trending: Awaited<ReturnType<typeof loadTrendingKeywords>> | null = null;
+    try {
+      trending = await loadTrendingKeywords(video.channelId, 12);
+    } catch (err) {
+      logger.warn({ err, videoId: video.id }, "Could not load trending keywords for suggestions");
+    }
+    const trendingTerms = trending?.keywords.map((k) => k.keyword) ?? [];
     const result = await ai.generateVideoKeywords(req.user!.id, {
       title: video.title,
       description: video.description,
       niche: video.channel.title,
+      trending: trendingTerms,
     });
-    res.json({ currentTags: video.tags, ...result });
+    res.json({
+      currentTags: video.tags,
+      ...result,
+      trending: trending?.keywords.slice(0, 12) ?? [],
+    });
   }),
 );
 

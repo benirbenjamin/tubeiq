@@ -59,6 +59,7 @@ const robots = [
   "Disallow: /audit",
   "Disallow: /comments",
   "Disallow: /seo",
+  "Disallow: /feed",
   "Disallow: /thumbnails",
   "Disallow: /ideas",
   "Disallow: /calendar",

@@ -25,6 +25,7 @@ import Comments from "@/pages/Comments";
 import ContentAudit from "@/pages/ContentAudit";
 import ChannelSettings from "@/pages/ChannelSettings";
 import VideoSeo from "@/pages/VideoSeo";
+import KeywordFeed from "@/pages/KeywordFeed";
 import ThumbnailStudio from "@/pages/ThumbnailStudio";
 import ContentIdeas from "@/pages/ContentIdeas";
 import ContentCalendar from "@/pages/ContentCalendar";
@@ -74,6 +75,7 @@ export default function App() {
         <Route path="audit" element={<ContentAudit />} />
         <Route path="comments" element={<Comments />} />
         <Route path="seo" element={<VideoSeo />} />
+        <Route path="feed" element={<KeywordFeed />} />
         <Route path="thumbnails" element={<ThumbnailStudio />} />
         <Route path="ideas" element={<ContentIdeas />} />
         <Route path="calendar" element={<ContentCalendar />} />

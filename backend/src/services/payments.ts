@@ -34,7 +34,7 @@ export async function getUsdRwfRate(
 
   try {
     const url = env.EXCHANGE_RATE_API_URL || DEFAULT_FX_URL;
-    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(3500) });
     if (!res.ok) throw new Error(`FX API responded with ${res.status}`);
     const data = (await res.json()) as {
       rates?: Record<string, number>;
@@ -110,8 +110,11 @@ export async function getPaymentConfig(): Promise<PaymentConfig> {
   );
   const enabledFlag = stored.enabled ?? true;
 
+  // Checkout needs the API base URL + secret key. The webhook secret is
+  // recommended for automatic confirmation, but admins can also approve
+  // payments manually, so do not disable checkout when it is missing.
   return {
-    enabled: enabledFlag && Boolean(baseUrl && secretKey && webhookSecret),
+    enabled: enabledFlag && Boolean(baseUrl && secretKey),
     baseUrl: baseUrl.replace(/\/$/, ""),
     secretKey,
     webhookSecret,
@@ -182,7 +185,7 @@ export async function savePaymentConfig(input: SavePaymentInput) {
   const stored = await readStored();
   const next: StoredPayment = { ...stored };
 
-  if (input.baseUrl !== undefined) next.baseUrl = input.baseUrl.replace(/\/$/, "");
+  if (input.baseUrl !== undefined) next.baseUrl = input.baseUrl.trim().replace(/\/$/, "");
   if (input.currency !== undefined) next.currency = input.currency.toUpperCase();
   if (input.usdToRwfRate !== undefined) next.usdToRwfRate = input.usdToRwfRate;
   if (input.creditsPerUsd !== undefined) next.creditsPerUsd = Math.min(25, input.creditsPerUsd);
@@ -208,7 +211,18 @@ export async function savePaymentConfig(input: SavePaymentInput) {
     create: { key: SETTING_KEY, value: next as any },
   });
 
-  return getAdminPaymentConfig();
+  // Read back and verify that secrets can be decrypted with the current key.
+  const saved = await getAdminPaymentConfig();
+  logger.info(
+    {
+      enabled: saved.enabled,
+      hasSecretKey: saved.hasSecretKey,
+      hasWebhookSecret: saved.hasWebhookSecret,
+      baseUrl: saved.baseUrl,
+    },
+    "Payment settings saved",
+  );
+  return saved;
 }
 
 export interface CheckoutInput {
@@ -236,7 +250,7 @@ export async function createBenixPayCheckout(config: PaymentConfig, input: Check
       ...(input.phone ? { customer_phone: input.phone } : {}),
       redirect_url: input.redirectUrl,
     }),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(20_000),
   });
 
   const text = await res.text();

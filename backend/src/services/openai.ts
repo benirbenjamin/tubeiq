@@ -615,7 +615,7 @@ export const ai = {
 
   async generateVideoKeywords(
     userId: string,
-    input: { title: string; description?: string | null; niche?: string },
+    input: { title: string; description?: string | null; niche?: string; trending?: string[] },
   ) {
     return runStructured({
       feature: "generateVideoKeywords",
@@ -625,7 +625,10 @@ export const ai = {
       system: SYSTEM_BASE,
       prompt:
         "Suggest search keywords and tags for this video. Provide intent per keyword and a relevance " +
-        "score 0-1. Tags must be <= 30 characters and there should be at most 15 tags.\n" +
+        "score 0-1. Tags must be <= 30 characters and there should be at most 15 tags. " +
+        "When a trending keyword list is provided, include the most relevant trending keywords for " +
+        "this video's topic (and close variations) where they match the content. Do not keyword-stuff " +
+        "or add unrelated trending terms.\n" +
         JSON.stringify(input),
       temperature: 0.6,
       maxTokens: 1200,

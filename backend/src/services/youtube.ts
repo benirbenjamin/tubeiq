@@ -710,6 +710,71 @@ export async function fetchPublicChannel(
   };
 }
 
+export interface TrendingVideo {
+  youtubeId: string;
+  title: string;
+  tags: string[];
+  views: number;
+  channelTitle?: string;
+  publishedAt?: string;
+  thumbnailUrl?: string;
+}
+
+/**
+ * Finds recent popular YouTube videos for a topic query. Uses the OAuth
+ * connection when available (no API key required), falling back to
+ * YOUTUBE_API_KEY.
+ */
+export async function fetchTrendingVideosForQuery(
+  query: string,
+  opts: {
+    connectionId?: string;
+    regionCode?: string;
+    publishedAfter?: Date;
+    maxResults?: number;
+  } = {},
+): Promise<TrendingVideo[]> {
+  const authClient: OAuth2Client | string | null = opts.connectionId
+    ? await getAuthedClient(opts.connectionId)
+    : env.YOUTUBE_API_KEY
+      ? env.YOUTUBE_API_KEY
+      : null;
+  if (!authClient) return [];
+
+  const youtube = google.youtube({ version: "v3", auth: authClient as never });
+  const publishedAfter = opts.publishedAfter ?? new Date(Date.now() - 45 * 86_400_000);
+  const { data } = await youtube.search.list({
+    part: ["snippet"],
+    q: query,
+    type: ["video"],
+    maxResults: Math.min(25, Math.max(1, opts.maxResults ?? 15)),
+    order: "viewCount",
+    publishedAfter: publishedAfter.toISOString(),
+    ...(opts.regionCode ? { regionCode: opts.regionCode } : {}),
+  } as never);
+
+  const ids = (data.items ?? [])
+    .map((item) => item.id?.videoId)
+    .filter((id): id is string => Boolean(id));
+  if (!ids.length) return [];
+
+  const { data: videoData } = await youtube.videos.list({
+    part: ["snippet", "statistics"],
+    id: ids.slice(0, 50),
+  });
+
+  return (videoData.items ?? []).map((v) => ({
+    youtubeId: v.id ?? "",
+    title: v.snippet?.title ?? "",
+    tags: v.snippet?.tags ?? [],
+    views: Number(v.statistics?.viewCount ?? 0),
+    channelTitle: v.snippet?.channelTitle ?? undefined,
+    publishedAt: v.snippet?.publishedAt ?? undefined,
+    thumbnailUrl:
+      v.snippet?.thumbnails?.medium?.url ?? v.snippet?.thumbnails?.default?.url ?? undefined,
+  }));
+}
+
 export async function fetchPublicRecentVideos(
   uploadsPlaylistId: string,
   limit = 20,

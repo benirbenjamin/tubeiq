@@ -11,15 +11,35 @@ const globalForRedis = globalThis as unknown as { redis?: Redis | null };
 function createRedis(): Redis | null {
   if (!env.REDIS_URL) return null;
   const client = new Redis(env.REDIS_URL, {
-    maxRetriesPerRequest: null,
+    // Never let a slow/unreachable Redis hang a serverless request.
+    maxRetriesPerRequest: 1,
     enableReadyCheck: false,
-    lazyConnect: false,
+    enableOfflineQueue: false,
+    connectTimeout: 3000,
+    commandTimeout: 3000,
+    retryStrategy: (times: number) => (times > 3 ? null : Math.min(times * 250, 1000)),
   });
   client.on("error", (err: Error) => {
     // eslint-disable-next-line no-console
     console.error("[redis] error:", err.message);
   });
   return client;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms = 3000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Redis operation timed out")), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 export const redis = globalForRedis.redis ?? createRedis();
@@ -31,7 +51,7 @@ export const cache = {
   async get<T>(key: string): Promise<T | null> {
     if (!redis) return null;
     try {
-      const raw = await redis.get(key);
+      const raw = await withTimeout(redis.get(key));
       return raw ? (JSON.parse(raw) as T) : null;
     } catch {
       return null;
@@ -40,7 +60,7 @@ export const cache = {
   async set(key: string, value: unknown, ttlSeconds = 300): Promise<void> {
     if (!redis) return;
     try {
-      await redis.set(key, JSON.stringify(value), "EX", ttlSeconds);
+      await withTimeout(redis.set(key, JSON.stringify(value), "EX", ttlSeconds));
     } catch {
       /* ignore */
     }
@@ -48,7 +68,7 @@ export const cache = {
   async del(...keys: string[]): Promise<void> {
     if (!redis) return;
     try {
-      if (keys.length) await redis.del(...keys);
+      if (keys.length) await withTimeout(redis.del(...keys));
     } catch {
       /* ignore */
     }

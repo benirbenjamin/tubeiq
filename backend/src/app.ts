@@ -23,6 +23,7 @@ import contentRoutes from "./routes/content.js";
 import billingRoutes from "./routes/billing.js";
 import accountRoutes from "./routes/account.js";
 import adminRoutes from "./routes/admin.js";
+import feedRoutes from "./routes/feed.js";
 
 export function createApp() {
   const app = express();
@@ -141,6 +142,7 @@ export function createApp() {
   app.use("/api/billing", billingRoutes);
   app.use("/api/account", accountRoutes);
   app.use("/api/admin", adminRoutes);
+  app.use("/api/feed", feedRoutes);
 
   app.use(notFound);
   app.use(errorHandler);

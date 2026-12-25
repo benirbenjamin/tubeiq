@@ -20,6 +20,7 @@ import {
   Bell,
   MessageSquare,
   SlidersHorizontal,
+  TrendingUp,
   X,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -33,6 +34,7 @@ const items = [
   { to: "/audit", label: "Content Audit", icon: ShieldAlert },
   { to: "/comments", label: "Comments", icon: MessageSquare },
   { to: "/seo", label: "Video SEO", icon: Search },
+  { to: "/feed", label: "Keyword Feed", icon: TrendingUp },
   { to: "/thumbnails", label: "Thumbnail Studio", icon: Image },
   { to: "/ideas", label: "Content Ideas", icon: Lightbulb },
   { to: "/calendar", label: "Content Calendar", icon: CalendarDays },
