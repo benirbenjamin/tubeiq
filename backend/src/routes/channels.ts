@@ -12,6 +12,7 @@ import { logger } from "../lib/logger.js";
 import { loadChannelAudit } from "../services/channelAudit.js";
 import { updateChannelMetadata, updateVideoMetadata } from "../services/youtube.js";
 import { parseKeywordList } from "../lib/keywords.js";
+import { sanitizeTags } from "../lib/tags.js";
 import { cleanTitle, cleanDescription } from "../services/contentAudit.js";
 import { audit } from "../services/audit.js";
 import { z } from "zod";
@@ -293,9 +294,7 @@ router.post(
       if (!title) title = db.title;
       const description = aiFix ? cleanDescription(aiFix.description) : cleanDescription(db.description ?? "");
       const rawTags = aiFix ? aiFix.tags : db.tags;
-      const tags = Array.from(
-        new Set((rawTags ?? []).map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 30)),
-      ).slice(0, 15);
+      const tags = sanitizeTags(rawTags ?? [], 15);
 
       const titleChanged = title !== db.title;
       const descChanged = description !== (db.description ?? "");
@@ -554,17 +553,29 @@ router.post(
     });
 
     const supportedChannelTypes = new Set(["title", "description", "keywords", "channel_description"]);
+    let generatedChannelDescription: string | null = null;
+    if (analysis.priorityRecommendations.some((r) => r.type === "description" || r.type === "channel_description")) {
+      try {
+        const generated = await ai.generateChannelDescription(req.user!.id, ctx);
+        generatedChannelDescription = generated.description;
+      } catch (err) {
+        logger.warn({ err, channelId: channel.id }, "Could not generate full channel description for recommendation");
+      }
+    }
+
     let createdRecommendations = 0;
     for (const r of analysis.priorityRecommendations) {
       if (!supportedChannelTypes.has(r.type)) continue;
+      const isDescription = r.type === "description" || r.type === "channel_description";
       await prisma.aIRecommendation.create({
         data: {
           userId: req.user!.id,
           channelId: channel.id,
           type: r.type,
           priority: r.priority,
-          currentValue: r.currentValue,
-          suggestedValue: r.suggestedValue,
+          currentValue: isDescription ? (channel.description ?? null) : r.currentValue,
+          suggestedValue:
+            isDescription && generatedChannelDescription ? generatedChannelDescription : r.suggestedValue,
           reason: r.reason,
           expectedBenefit: r.expectedBenefit,
           sourceAnalysisId: record.id,

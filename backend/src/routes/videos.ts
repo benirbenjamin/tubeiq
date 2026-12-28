@@ -16,6 +16,8 @@ import {
 import { computeDescriptionScore } from "../services/contentAudit.js";
 import { aiLimiter } from "../middleware/rateLimit.js";
 import { audit } from "../services/audit.js";
+import { logger } from "../lib/logger.js";
+import { sanitizeTags } from "../lib/tags.js";
 import { enqueue } from "../workers/queues.js";
 
 const router = Router();
@@ -160,8 +162,23 @@ router.post(
       },
     });
 
+    let generatedDescription: string | null = null;
+    if (analysis.recommendations.some((r) => r.type === "description")) {
+      try {
+        const generated = await ai.generateVideoDescription(req.user!.id, {
+          title: video.title,
+          currentDescription: video.description,
+          keywords: video.tags,
+        });
+        generatedDescription = generated.description;
+      } catch (err) {
+        logger.warn({ err, videoId: video.id }, "Could not generate full video description for recommendation");
+      }
+    }
+
     for (const r of analysis.recommendations) {
       if (!["title", "description", "keywords", "thumbnail"].includes(r.type)) continue;
+      const isDescription = r.type === "description";
       await prisma.aIRecommendation.create({
         data: {
           userId: req.user!.id,
@@ -169,8 +186,9 @@ router.post(
           videoId: video.id,
           type: r.type,
           priority: r.priority,
-          currentValue: r.currentValue,
-          suggestedValue: r.suggestedValue,
+          currentValue: isDescription ? (video.description ?? null) : r.currentValue,
+          suggestedValue:
+            isDescription && generatedDescription ? generatedDescription : r.suggestedValue,
           reason: r.reason,
           expectedBenefit: r.expectedBenefit,
           sourceAnalysisId: record.id,
@@ -212,6 +230,7 @@ router.post(
     });
     if (!video) throw new HttpError(404, "Video not found");
 
+    const cleanTags = body.tags !== undefined ? sanitizeTags(body.tags, 15) : undefined;
     const before = { title: video.title, description: video.description, tags: video.tags };
     const history = await prisma.optimizationHistory.create({
       data: {
@@ -233,7 +252,7 @@ router.post(
       await updateVideoMetadata(video.channel.connectionId, video.youtubeId, {
         title: body.title,
         description: body.description,
-        tags: body.tags,
+        tags: cleanTags,
       });
       await prisma.$transaction([
         prisma.optimizationHistory.update({
@@ -245,7 +264,7 @@ router.post(
           data: {
             ...(body.title != null ? { title: body.title } : {}),
             ...(body.description != null ? { description: body.description } : {}),
-            ...(body.tags ? { tags: body.tags } : {}),
+            ...(cleanTags ? { tags: cleanTags } : {}),
             optimizationStatus: "optimized",
           },
         }),

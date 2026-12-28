@@ -47,6 +47,63 @@ interface VideoAudit {
   issues: Issue[];
 }
 
+interface MonetizationCheck {
+  key: string;
+  label: string;
+  status: "pass" | "warning" | "fail";
+  score: number;
+  summary: string;
+  details: string[];
+  actions: string[];
+}
+
+interface DuplicatePair {
+  videoAId: string;
+  videoATitle: string;
+  videoBId: string;
+  videoBTitle: string;
+  titleSimilarity: number;
+  descriptionSimilarity: number;
+  reasons: string[];
+}
+
+interface RepeatedTemplate {
+  kind: "title" | "description" | "tags";
+  pattern: string;
+  count: number;
+  titles: string[];
+}
+
+interface SuspiciousContent {
+  videoId: string;
+  title: string;
+  category: string;
+  severity: Severity;
+  matchedTerms: string[];
+  explanation: string;
+  action: string;
+}
+
+interface PostMonetizationRisk {
+  title: string;
+  severity: Severity;
+  explanation: string;
+  evidence: string[];
+  action: string;
+}
+
+interface MonetizationReport {
+  eligibility: "likely_ok" | "needs_attention" | "high_risk";
+  readinessScore: number;
+  summary: string;
+  checks: MonetizationCheck[];
+  duplicatePairs: DuplicatePair[];
+  repeatedTemplates: RepeatedTemplate[];
+  suspiciousContent: SuspiciousContent[];
+  postMonetizationRisks: PostMonetizationRisk[];
+  policyWatchlist: string[];
+}
+
 interface ChannelAudit {
   generatedAt: string;
   overallContentScore: number;
@@ -77,6 +134,7 @@ interface ChannelAudit {
   };
   coreIssues: Issue[];
   boostOpportunities: Array<{ videoId: string; title: string; reason: string; action: string }>;
+  monetizationReport: MonetizationReport;
 }
 
 interface AiAudit {
@@ -272,6 +330,179 @@ export default function ContentAudit() {
               Apply updates your channel branding and up to 6 flagged videos on YouTube after confirmation.
             </span>
           </div>
+
+          {audit.monetizationReport && (
+            <Card>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <CardTitle>Monetization policy report</CardTitle>
+                  <CardDescription className="mt-1">
+                    Checks what YouTube reviews for monetization and what can cause rejection or removal after approval. Based on your stored metadata — YouTube also reviews actual video/audio content and copyright.
+                  </CardDescription>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge
+                    variant={
+                      audit.monetizationReport.eligibility === "likely_ok"
+                        ? "success"
+                        : audit.monetizationReport.eligibility === "needs_attention"
+                          ? "warning"
+                          : "danger"
+                    }
+                  >
+                    {audit.monetizationReport.eligibility.replace(/_/g, " ")}
+                  </Badge>
+                  <Badge variant="outline">Readiness {audit.monetizationReport.readinessScore}/100</Badge>
+                </div>
+              </div>
+              <p className="mt-3 text-sm text-foreground/85">{audit.monetizationReport.summary}</p>
+
+              <div className="mt-4 grid gap-3 lg:grid-cols-2">
+                {audit.monetizationReport.checks.map((c) => (
+                  <div key={c.key} className="rounded-xl border border-border bg-background/40 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold text-white">{c.label}</p>
+                      <div className="flex items-center gap-2">
+                        <Badge
+                          variant={
+                            c.status === "pass" ? "success" : c.status === "warning" ? "warning" : "danger"
+                          }
+                        >
+                          {c.status}
+                        </Badge>
+                        <span className="text-xs text-muted-foreground">{c.score}/100</span>
+                      </div>
+                    </div>
+                    <p className="mt-2 text-xs text-foreground/80">{c.summary}</p>
+                    {c.details.length > 0 && (
+                      <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                        {c.details.slice(0, 5).map((d, i) => (
+                          <li key={i}>{d}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {c.status !== "pass" && c.actions.length > 0 && (
+                      <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-emerald-300/90">
+                        {c.actions.slice(0, 3).map((a, i) => (
+                          <li key={i}>{a}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {audit.monetizationReport.duplicatePairs.length > 0 && (
+                <div className="mt-5">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                    Detected similar / duplicate uploads
+                  </h4>
+                  <div className="mt-2 space-y-2">
+                    {audit.monetizationReport.duplicatePairs.slice(0, 8).map((p, i) => (
+                      <div key={i} className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs">
+                        <p className="text-white">
+                          <Link to={`/videos/${p.videoAId}`} className="hover:underline">
+                            {p.videoATitle}
+                          </Link>{" "}
+                          ↔{" "}
+                          <Link to={`/videos/${p.videoBId}`} className="hover:underline">
+                            {p.videoBTitle}
+                          </Link>
+                        </p>
+                        <p className="mt-1 text-amber-300/90">
+                          Title similarity {Math.round(p.titleSimilarity * 100)}% · Description similarity{" "}
+                          {Math.round(p.descriptionSimilarity * 100)}% · {p.reasons.join(", ")}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {audit.monetizationReport.repeatedTemplates.length > 0 && (
+                <div className="mt-5">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                    Repeated title / description / tag templates
+                  </h4>
+                  <div className="mt-2 space-y-2">
+                    {audit.monetizationReport.repeatedTemplates.map((t, i) => (
+                      <div key={i} className="rounded-lg border border-border bg-background/40 p-3 text-xs">
+                        <div className="flex items-center gap-2">
+                          <Badge variant="warning">{t.kind}</Badge>
+                          <span className="text-foreground/85">Used on {t.count} videos</span>
+                        </div>
+                        <p className="mt-1 font-mono text-[11px] text-muted-foreground">{t.pattern}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {audit.monetizationReport.suspiciousContent.length > 0 && (
+                <div className="mt-5">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                    Reused / copyright / third-party content signals
+                  </h4>
+                  <div className="mt-2 grid gap-2 md:grid-cols-2">
+                    {audit.monetizationReport.suspiciousContent.slice(0, 12).map((s, i) => (
+                      <div key={i} className="rounded-lg border border-border bg-background/40 p-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant={severityVariant[s.severity]}>{s.severity}</Badge>
+                          <span className="font-medium text-white">{s.category}</span>
+                        </div>
+                        <Link to={`/videos/${s.videoId}`} className="mt-1 block truncate text-foreground/85 hover:underline">
+                          {s.title}
+                        </Link>
+                        <p className="mt-1 text-muted-foreground">Matched: {s.matchedTerms.join(", ")}</p>
+                        <p className="mt-1 text-foreground/75">{s.explanation}</p>
+                        <p className="mt-1 text-emerald-300/90">Fix: {s.action}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {audit.monetizationReport.postMonetizationRisks.length > 0 && (
+                <div className="mt-5">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-red-300">
+                    What could cause rejection or disapproval after monetization
+                  </h4>
+                  <div className="mt-2 space-y-2">
+                    {audit.monetizationReport.postMonetizationRisks.map((r, i) => (
+                      <div key={i} className="rounded-lg border border-red-500/20 bg-red-500/5 p-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant={severityVariant[r.severity]}>{r.severity}</Badge>
+                          <p className="text-sm font-semibold text-white">{r.title}</p>
+                        </div>
+                        <p className="mt-1 text-foreground/80">{r.explanation}</p>
+                        {r.evidence.length > 0 && (
+                          <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+                            {r.evidence.slice(0, 5).map((e, j) => (
+                              <li key={j}>{e}</li>
+                            ))}
+                          </ul>
+                        )}
+                        <p className="mt-1 text-emerald-300/90">Action: {r.action}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {audit.monetizationReport.policyWatchlist.length > 0 && (
+                <div className="mt-5 rounded-xl border border-border bg-background/40 p-4">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Ongoing monetization watchlist
+                  </h4>
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-foreground/80">
+                    {audit.monetizationReport.policyWatchlist.map((item, i) => (
+                      <li key={i}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </Card>
+          )}
 
           {audit.coreIssues.length > 0 && (
             <Card>

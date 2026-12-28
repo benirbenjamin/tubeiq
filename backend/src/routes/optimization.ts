@@ -7,6 +7,7 @@ import { requireAuth, requireVerified } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { audit } from "../services/audit.js";
 import { parseKeywordList } from "../lib/keywords.js";
+import { sanitizeTags } from "../lib/tags.js";
 
 const router = Router();
 
@@ -129,13 +130,10 @@ router.post(
       }
       case "keywords": {
         if (video) {
-          const tags =
-            req.body.tags ??
-            value
-              .split(",")
-              .map((t: string) => t.trim())
-              .filter(Boolean)
-              .slice(0, 15);
+          const tags = sanitizeTags(
+            req.body.tags ?? value.split(","),
+            15,
+          );
           operation = "update_keywords";
           before = { tags: video.tags };
           after = { tags };

@@ -2,6 +2,7 @@ import { Router } from "express";
 import { prisma } from "../lib/prisma.js";
 import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth } from "../middleware/auth.js";
+import { computeAnalyticsInsights } from "../services/analyticsInsights.js";
 
 const router = Router();
 
@@ -32,18 +33,39 @@ router.get(
       req.query.to ? String(req.query.to) : undefined,
     );
 
-    const [rows, videos] = await Promise.all([
+    const tzOffsetMinutes = Number(req.query.tzOffset ?? 0) || 0;
+    const rangeDays = Math.max(1, Math.round((end.getTime() - start.getTime()) / 86_400_000));
+
+    const videos = await prisma.youTubeVideo.findMany({
+      where: { channelId: channel.id },
+      orderBy: { publishedAt: "desc" },
+      take: 200,
+    });
+    const videoIds = videos.map((v) => v.id);
+
+    const [rows, analyticsAgg] = await Promise.all([
       prisma.channelAnalytics.findMany({
         where: { channelId: channel.id, date: { gte: start, lte: end } },
         orderBy: { date: "asc" },
       }),
-      prisma.youTubeVideo.findMany({
-        where: { channelId: channel.id },
-        orderBy: { viewCount: "desc" },
-        take: 10,
-        include: { analytics: { where: { date: { gte: start, lte: end } } } },
+      prisma.videoAnalytics.groupBy({
+        by: ["videoId"],
+        where: { videoId: { in: videoIds }, date: { gte: start, lte: end } },
+        _avg: { impressionsCtr: true, averageViewPercentage: true },
+        _sum: { views: true },
       }),
     ]);
+
+    const aggMap = new Map(
+      analyticsAgg.map((a) => [
+        a.videoId,
+        {
+          ctr: a._avg.impressionsCtr ?? null,
+          retention: a._avg.averageViewPercentage ?? null,
+          periodViews: a._sum.views ?? 0,
+        },
+      ]),
+    );
 
     const series = rows.map((r) => ({
       date: r.date.toISOString().slice(0, 10),
@@ -64,24 +86,45 @@ router.get(
       { views: 0, watchTimeMinutes: 0, netSubscribers: 0 },
     );
 
-    const videoPerformance = videos.map((v) => ({
-      id: v.id,
-      title: v.title,
-      views: Number(v.viewCount),
-      likes: Number(v.likeCount),
-      comments: Number(v.commentCount),
-      periodViews: v.analytics.reduce((s, a) => s + a.views, 0),
-      ctr: (() => {
-        const vals = v.analytics.map((a) => a.impressionsCtr).filter((x): x is number => x != null);
-        return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
-      })(),
-      retention: (() => {
-        if (!v.analytics.length) return null;
-        return v.analytics.reduce((s, a) => s + (a.averageViewPercentage ?? 0), 0) / v.analytics.length;
-      })(),
-    }));
+    const allVideos = videos.map((v) => {
+      const agg = aggMap.get(v.id);
+      return {
+        id: v.id,
+        title: v.title,
+        views: Number(v.viewCount),
+        likes: Number(v.likeCount),
+        comments: Number(v.commentCount),
+        periodViews: agg?.periodViews ?? 0,
+        ctr: agg?.ctr ?? null,
+        retention: agg?.retention ?? null,
+      };
+    });
+    const videoPerformance = [...allVideos].sort((a, b) => b.views - a.views).slice(0, 10);
 
-    res.json({ series, totals, videoPerformance, hasAnalytics: rows.length > 0 });
+    const insights = computeAnalyticsInsights({
+      videos: videos.map((v) => {
+        const agg = aggMap.get(v.id);
+        return {
+          id: v.id,
+          title: v.title,
+          publishedAt: v.publishedAt,
+          viewCount: Number(v.viewCount),
+          likeCount: Number(v.likeCount),
+          commentCount: Number(v.commentCount),
+          durationSeconds: v.durationSeconds,
+          tags: v.tags,
+          description: v.description,
+          ctr: agg?.ctr ?? null,
+          retention: agg?.retention ?? null,
+          periodViews: agg?.periodViews ?? 0,
+        };
+      }),
+      channelRows: rows.map((r) => ({ date: r.date, views: r.views })),
+      tzOffsetMinutes,
+      rangeDays,
+    });
+
+    res.json({ series, totals, videoPerformance, hasAnalytics: rows.length > 0, insights });
   }),
 );
 

@@ -68,6 +68,73 @@ const REUSED_CONTENT_PATTERNS = [
   /\bno commentary\b/i,
 ];
 
+const SUSPICIOUS_CONTENT_CATEGORIES: Array<{
+  category: string;
+  pattern: RegExp;
+  severity: Severity;
+  explanation: string;
+  action: string;
+}> = [
+  {
+    category: "Compilation or re-upload",
+    pattern: /\b(compilation|compilations|re-?upload|reposted|best of|top \d+|full video|full movie|full episode)\b/i,
+    severity: "high",
+    explanation:
+      "Titles/descriptions suggest compilations or re-uploaded content. YouTube's reused-content policy requires original, transformative value.",
+    action: "Remove reposted/compilation uploads or add clear original commentary, editing and analysis you own.",
+  },
+  {
+    category: "Movie, TV or third-party footage",
+    pattern: /\b(movie|movies|film|tv show|tv series|series|episode|cartoon|anime episode|trailer)\b/i,
+    severity: "high",
+    explanation:
+      "Mentions third-party movie/TV/series footage, which can trigger copyright and reused-content issues unless licensed or clearly transformative.",
+    action: "Only use licensed footage or add substantial original review/commentary and verify rights.",
+  },
+  {
+    category: "Clips, highlights or reaction content",
+    pattern: /\b(clips?|highlights?|reaction|reacts?|no commentary)\b/i,
+    severity: "medium",
+    explanation:
+      "Clip/highlight/reaction formats are reviewed for reused content unless they include meaningful original commentary or transformation.",
+    action: "Add on-camera/voice commentary, editing and analysis; avoid uploading unedited third-party clips.",
+  },
+  {
+    category: "Music or audio licensing risk",
+    pattern: /\b(music|song|songs|lyrics|remix|beat|instrumental|karaoke|audio)\b/i,
+    severity: "medium",
+    explanation:
+      "Music-heavy content may need licensed or original audio. Copyright claims can affect monetization.",
+    action: "Use YouTube Audio Library, licensed music or your own original audio and keep license records.",
+  },
+  {
+    category: "Reposted social media content",
+    pattern: /\b(tiktok|instagram|reels?|facebook video|twitter video|x video)\b/i,
+    severity: "medium",
+    explanation:
+      "Content reposted from other platforms is a common reused-content signal.",
+    action: "Only upload your own videos or clearly transformative compilations with permission.",
+  },
+];
+
+const SENSITIVE_TOPIC_PATTERN =
+  /\b(drugs?|cocaine|meth|porn|xxx|nude|naked|gambling|casino|betting|weapon|gun|shoot|kill|murder|suicide|hack|hacking|scam|fraud|misleading|clickbait)\b/i;
+
+function tokenSet(text: string | null | undefined): Set<string> {
+  return new Set(
+    normalizeForCompare(text)
+      .split(" ")
+      .filter((w) => w.length >= 3 && !STOPWORDS.has(w)),
+  );
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (!a.size || !b.size) return 0;
+  let intersection = 0;
+  for (const item of a) if (b.has(item)) intersection++;
+  return intersection / (a.size + b.size - intersection);
+}
+
 function clamp(n: number, min = 0, max = 100) {
   return Math.max(min, Math.min(max, Math.round(n)));
 }
@@ -397,6 +464,8 @@ export interface AuditChannelInput {
   title: string;
   description?: string | null;
   keywords?: string | null;
+  avatarUrl?: string | null;
+  bannerUrl?: string | null;
   subscriberCount: number;
   videoCount: number;
   videos: AuditVideoInput[];
@@ -416,6 +485,63 @@ export interface VideoAudit {
   tagIssues: AuditIssue[];
   textIssues: AuditIssue[];
   issues: AuditIssue[];
+}
+
+export interface MonetizationCheck {
+  key: string;
+  label: string;
+  status: "pass" | "warning" | "fail";
+  score: number;
+  summary: string;
+  details: string[];
+  actions: string[];
+}
+
+export interface DuplicatePair {
+  videoAId: string;
+  videoATitle: string;
+  videoBId: string;
+  videoBTitle: string;
+  titleSimilarity: number;
+  descriptionSimilarity: number;
+  reasons: string[];
+}
+
+export interface RepeatedTemplate {
+  kind: "title" | "description" | "tags";
+  pattern: string;
+  count: number;
+  titles: string[];
+}
+
+export interface SuspiciousContent {
+  videoId: string;
+  title: string;
+  category: string;
+  severity: Severity;
+  matchedTerms: string[];
+  explanation: string;
+  action: string;
+}
+
+export interface PostMonetizationRisk {
+  title: string;
+  severity: Severity;
+  explanation: string;
+  evidence: string[];
+  action: string;
+}
+
+export interface MonetizationReport {
+  eligibility: "likely_ok" | "needs_attention" | "high_risk";
+  readinessScore: number;
+  summary: string;
+  checks: MonetizationCheck[];
+  duplicatePairs: DuplicatePair[];
+  repeatedTemplates: RepeatedTemplate[];
+  suspiciousContent: SuspiciousContent[];
+  postMonetizationRisks: PostMonetizationRisk[];
+  policyWatchlist: string[];
 }
 
 export interface ChannelAudit {
@@ -448,6 +574,7 @@ export interface ChannelAudit {
   };
   coreIssues: AuditIssue[];
   boostOpportunities: Array<{ videoId: string; title: string; reason: string; action: string }>;
+  monetizationReport: MonetizationReport;
 }
 
 function titleIssuesFor(title: string): AuditIssue[] {
@@ -568,6 +695,148 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
     if (textIssues.some((x) => x.severity === "high" || x.severity === "medium")) unusualTextVideos++;
   }
 
+  // Near-duplicate detection (similar titles/descriptions, not just identical).
+  const duplicatePairs: DuplicatePair[] = [];
+  const nearDupVideos = new Set<string>();
+  const pairLimit = Math.min(videos.length, 80);
+  const tokenCache = videos.map((v) => ({
+    title: tokenSet(v.title),
+    desc: tokenSet(v.description),
+  }));
+  for (let i = 0; i < pairLimit; i++) {
+    for (let j = i + 1; j < pairLimit; j++) {
+      const a = videos[i];
+      const b = videos[j];
+      if (a.id === b.id) continue;
+      const sameTitle = normalizeForCompare(a.title) === normalizeForCompare(b.title);
+      const sameDesc =
+        (a.description ?? "").trim().length >= 30 &&
+        (b.description ?? "").trim().length >= 30 &&
+        normalizeForCompare(a.description) === normalizeForCompare(b.description);
+      const titleSimilarity = sameTitle
+        ? 1
+        : jaccardSimilarity(tokenCache[i].title, tokenCache[j].title);
+      const descriptionSimilarity = sameDesc
+        ? 1
+        : (a.description ?? "").trim().length >= 30 && (b.description ?? "").trim().length >= 30
+          ? jaccardSimilarity(tokenCache[i].desc, tokenCache[j].desc)
+          : 0;
+      const reasons: string[] = [];
+      if (titleSimilarity >= 0.65) reasons.push(`titles ${Math.round(titleSimilarity * 100)}% similar`);
+      if (descriptionSimilarity >= 0.7) {
+        reasons.push(`descriptions ${Math.round(descriptionSimilarity * 100)}% similar`);
+      }
+      if (reasons.length) {
+        duplicatePairs.push({
+          videoAId: a.id,
+          videoATitle: a.title,
+          videoBId: b.id,
+          videoBTitle: b.title,
+          titleSimilarity: Math.round(titleSimilarity * 100) / 100,
+          descriptionSimilarity: Math.round(descriptionSimilarity * 100) / 100,
+          reasons,
+        });
+        nearDupVideos.add(a.id);
+        nearDupVideos.add(b.id);
+      }
+    }
+  }
+  duplicatePairs.sort(
+    (a, b) =>
+      Math.max(b.titleSimilarity, b.descriptionSimilarity) -
+      Math.max(a.titleSimilarity, a.descriptionSimilarity),
+  );
+  const duplicatePairsTop = duplicatePairs.slice(0, 20);
+  const nearDupRatio = nearDupVideos.size / n;
+
+  // Repeated title/description/tag templates (repetitious content signals).
+  const titlePatternGroups = new Map<string, string[]>();
+  const descOpeningGroups = new Map<string, string[]>();
+  const tagSetGroups = new Map<string, string[]>();
+  for (const v of videos) {
+    const titlePattern = normalizeForCompare(v.title)
+      .replace(/\b\d+\b/g, "#")
+      .split(" ")
+      .slice(0, 4)
+      .join(" ");
+    if (titlePattern) {
+      const list = titlePatternGroups.get(titlePattern) ?? [];
+      list.push(v.title);
+      titlePatternGroups.set(titlePattern, list);
+    }
+    const descNorm = normalizeForCompare(v.description);
+    if (descNorm.split(" ").length >= 6) {
+      const opening = descNorm.split(" ").slice(0, 10).join(" ");
+      const list = descOpeningGroups.get(opening) ?? [];
+      list.push(v.title);
+      descOpeningGroups.set(opening, list);
+    }
+    const tagKey = [...v.tags]
+      .map((t) => t.toLowerCase().trim())
+      .filter(Boolean)
+      .sort()
+      .join("|");
+    if (tagKey) {
+      const list = tagSetGroups.get(tagKey) ?? [];
+      list.push(v.title);
+      tagSetGroups.set(tagKey, list);
+    }
+  }
+  const repeatedTemplates: RepeatedTemplate[] = [];
+  for (const [pattern, titles] of titlePatternGroups) {
+    if (titles.length >= 3) {
+      repeatedTemplates.push({ kind: "title", pattern, count: titles.length, titles: titles.slice(0, 5) });
+    }
+  }
+  for (const [pattern, titles] of descOpeningGroups) {
+    if (titles.length >= 3) {
+      repeatedTemplates.push({ kind: "description", pattern, count: titles.length, titles: titles.slice(0, 5) });
+    }
+  }
+  for (const [pattern, titles] of tagSetGroups) {
+    if (titles.length >= 3) {
+      const tags = pattern.split("|");
+      repeatedTemplates.push({
+        kind: "tags",
+        pattern: `Same tag set (${tags.length} tags: ${tags.slice(0, 3).join(", ")})`,
+        count: titles.length,
+        titles: titles.slice(0, 5),
+      });
+    }
+  }
+  repeatedTemplates.sort((a, b) => b.count - a.count);
+  const repeatedTemplatesTop = repeatedTemplates.slice(0, 10);
+
+  // Suspicious / reused / copyright-risk and sensitive-topic signals.
+  const suspiciousAll: SuspiciousContent[] = [];
+  const sensitiveVideos: Array<{ videoId: string; title: string; matched: string[] }> = [];
+  for (const v of videos) {
+    const text = `${v.title}\n${v.description ?? ""}\n${v.tags.join(" ")}`;
+    for (const rule of SUSPICIOUS_CONTENT_CATEGORIES) {
+      const matches = Array.from(
+        new Set((text.match(rule.pattern) ?? []).map((m) => m.toLowerCase())),
+      );
+      if (matches.length) {
+        suspiciousAll.push({
+          videoId: v.id,
+          title: v.title,
+          category: rule.category,
+          severity: rule.severity,
+          matchedTerms: matches.slice(0, 5),
+          explanation: rule.explanation,
+          action: rule.action,
+        });
+      }
+    }
+    const sensitiveMatches = Array.from(
+      new Set((text.match(SENSITIVE_TOPIC_PATTERN) ?? []).map((m) => m.toLowerCase())),
+    );
+    if (sensitiveMatches.length) {
+      sensitiveVideos.push({ videoId: v.id, title: v.title, matched: sensitiveMatches.slice(0, 5) });
+    }
+  }
+  const suspiciousContent = suspiciousAll.slice(0, 40);
+
   const duplicateDescriptionRatio = duplicateDescriptions / n;
   const duplicateTitleRatio = duplicateTitles / n;
   const shortDescriptionRatio = shortDescriptions / n;
@@ -575,11 +844,12 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
 
   // Reused-content likelihood (0–100): higher = more signals of reused/unoriginal content.
   const reusedLikelihood = clamp(
-    duplicateDescriptionRatio * 34 +
-      duplicateTitleRatio * 20 +
-      shortDescriptionRatio * 16 +
-      reusedPatternRatio * 22 +
-      (noMetadata / n) * 8,
+    duplicateDescriptionRatio * 28 +
+      duplicateTitleRatio * 16 +
+      shortDescriptionRatio * 14 +
+      reusedPatternRatio * 20 +
+      nearDupRatio * 16 +
+      (noMetadata / n) * 6,
   );
   const reusedLevel: "low" | "medium" | "high" = reusedLikelihood >= 60 ? "high" : reusedLikelihood >= 30 ? "medium" : "low";
 
@@ -588,6 +858,8 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
   if (duplicateTitles > 0) reusedSignals.push(`${duplicateTitles} duplicate title${duplicateTitles === 1 ? "" : "s"} detected.`);
   if (shortDescriptions > 0) reusedSignals.push(`${shortDescriptions} video${shortDescriptions === 1 ? "" : "s"} have very short or empty descriptions.`);
   if (reusedPatternHits > 0) reusedSignals.push(`${reusedPatternHits} video${reusedPatternHits === 1 ? "" : "s"} use titles/descriptions associated with compilations, re-uploads, clips or reposted content.`);
+  if (nearDupVideos.size > 0) reusedSignals.push(`${nearDupVideos.size} video${nearDupVideos.size === 1 ? "" : "s"} are near-duplicates of other uploads (similar title/description).`);
+  if (repeatedTemplatesTop.length) reusedSignals.push(`${repeatedTemplatesTop.length} repeated title/description/tag template${repeatedTemplatesTop.length === 1 ? "" : "s"} found across multiple uploads.`);
   if (reusedExamples.length) reusedSignals.push(`Examples: ${reusedExamples.join("; ")}`);
   if (!reusedSignals.length) reusedSignals.push("No duplicate descriptions, duplicate titles or reused-content keywords were detected in stored metadata.");
 
@@ -747,6 +1019,264 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
       (100 - monetizationRiskScore) * 0.25,
   );
 
+  // --- Comprehensive monetization policy report --------------------------
+  const channelCompletenessScore = clamp(
+    (channelDescLen >= 250 ? 40 : channelDescLen >= 100 ? 25 : channelDescLen > 0 ? 10 : 0) +
+      ((channel.keywords ?? "").trim() ? 25 : 0) +
+      (channel.avatarUrl ? 15 : 0) +
+      (channel.bannerUrl ? 10 : 0) +
+      (videos.length > 0 ? 10 : 0),
+  );
+  const copyrightPenalty = suspiciousAll.reduce(
+    (sum, s) => sum + (s.severity === "high" ? 25 : s.severity === "medium" ? 12 : 6),
+    0,
+  );
+  const copyrightScore = clamp(100 - Math.min(100, copyrightPenalty));
+  const sensitiveScore = clamp(100 - sensitiveVideos.length * 20);
+  const linksVideos = videoAudits.filter((a) =>
+    a.issues.some((i) => i.code === "too_many_links" || i.code === "contact_info"),
+  ).length;
+  const linksScore = clamp(100 - (linksVideos / n) * 100);
+  const misleadingScore = clamp(100 - spamRatio * 100);
+  const originalScore = clamp(100 - reusedLikelihood);
+  const repetitivePenalty =
+    nearDupRatio * 60 +
+    (repeatedTemplatesTop.length ? 20 : 0) +
+    (videos.length >= 4 && topicVariety < 0.5 ? 20 : 0);
+  const repetitiveScore = clamp(100 - Math.min(100, repetitivePenalty));
+
+  const checkStatus = (score: number): "pass" | "warning" | "fail" =>
+    score >= 80 ? "pass" : score >= 55 ? "warning" : "fail";
+
+  const suspiciousByCategory = new Map<string, number>();
+  for (const item of suspiciousAll) {
+    suspiciousByCategory.set(item.category, (suspiciousByCategory.get(item.category) ?? 0) + 1);
+  }
+
+  const checks: MonetizationCheck[] = [
+    {
+      key: "originality",
+      label: "Original content / reused content",
+      status: checkStatus(originalScore),
+      score: originalScore,
+      summary:
+        originalScore >= 80
+          ? "Low reused-content risk signals in stored metadata."
+          : reusedLikelihood >= 60
+            ? "High reused-content risk: duplicate/repetitive uploads or copied metadata detected."
+            : "Some reused-content risk signals detected.",
+      details: reusedSignals.slice(0, 8),
+      actions: reusedActions,
+    },
+    {
+      key: "copyright",
+      label: "Copyright & third-party content",
+      status: checkStatus(copyrightScore),
+      score: copyrightScore,
+      summary:
+        suspiciousAll.length === 0
+          ? "No obvious compilation/re-upload/movie/music risk keywords detected."
+          : `${suspiciousAll.length} video signal${suspiciousAll.length === 1 ? "" : "s"} suggest third-party, compilation, clip or music content — review licensing and transformative value.`,
+      details: [...suspiciousByCategory.entries()].map(([category, count]) => `${category}: ${count} video${count === 1 ? "" : "s"}`),
+      actions: Array.from(new Set(SUSPICIOUS_CONTENT_CATEGORIES.map((c) => c.action))),
+    },
+    {
+      key: "misleading",
+      label: "Misleading metadata & spam",
+      status: checkStatus(misleadingScore),
+      score: misleadingScore,
+      summary:
+        spamVideos === 0
+          ? "No misleading claims, spam formatting or hidden-character issues detected."
+          : `${spamVideos} video${spamVideos === 1 ? "" : "s"} contain misleading claims, spam formatting, unusual characters or suspicious text.`,
+      details: videoAudits
+        .filter((a) => a.issues.some((i) => ["misleading_claim", "unusual_characters", "keyword_stuffing", "emoji_spam", "repeated_punctuation", "all_caps", "duplicate_text", "contact_info", "too_many_links"].includes(i.code)))
+        .slice(0, 8)
+        .map((a) => `${a.title}: ${a.issues.find((i) => i.severity === "high" || i.severity === "medium")?.message ?? "metadata issue"}`),
+      actions: [
+        "Use accurate titles/thumbnails that match the video content.",
+        "Remove exaggerated claims (guaranteed, 100%, instantly viral) and spam formatting.",
+        "Remove hidden characters, excessive emoji and keyword stuffing.",
+      ],
+    },
+    {
+      key: "repetitious",
+      label: "Repetitious / mass-produced content",
+      status: checkStatus(repetitiveScore),
+      score: repetitiveScore,
+      summary:
+        nearDupVideos.size === 0 && repeatedTemplatesTop.length === 0
+          ? "No near-duplicate videos or repeated templates detected."
+          : `${nearDupVideos.size} near-duplicate video${nearDupVideos.size === 1 ? "" : "s"} and ${repeatedTemplatesTop.length} repeated template${repeatedTemplatesTop.length === 1 ? "" : "s"} detected.`,
+      details: [
+        ...repeatedTemplatesTop.slice(0, 6).map((t) => `${t.kind} template used ${t.count} times: ${t.pattern}`),
+        ...duplicatePairsTop.slice(0, 4).map((p) => `Similar uploads: "${p.videoATitle}" and "${p.videoBTitle}" (${p.reasons.join(", ")})`),
+      ],
+      actions: [
+        "Vary titles, descriptions and tags instead of using the same template on every upload.",
+        "Avoid uploading multiple near-identical videos; merge or transform them into original content.",
+        "Add meaningful differences in topic, format and value per upload.",
+      ],
+    },
+    {
+      key: "branding",
+      label: "Channel trust & completeness",
+      status: checkStatus(channelCompletenessScore),
+      score: channelCompletenessScore,
+      summary:
+        channelCompletenessScore >= 80
+          ? "Channel branding and metadata are reasonably complete."
+          : "Channel description, keywords, avatar/banner or uploads are incomplete — finish your channel profile.",
+      details: [
+        `Description: ${channelDescLen} characters`,
+        `Channel keywords: ${(channel.keywords ?? "").trim() ? "present" : "missing"}`,
+        `Avatar: ${channel.avatarUrl ? "present" : "missing"}, banner: ${channel.bannerUrl ? "present" : "missing"}`,
+        `Stored videos: ${videos.length}`,
+      ],
+      actions: [
+        "Write a clear 250+ character channel description and add 5–10 relevant channel keywords.",
+        "Upload a recognizable profile picture and banner.",
+      ],
+    },
+    {
+      key: "links",
+      label: "External links & contact spam",
+      status: checkStatus(linksScore),
+      score: linksScore,
+      summary:
+        linksVideos === 0
+          ? "No excessive links or contact-info spam detected in video metadata."
+          : `${linksVideos} video${linksVideos === 1 ? "" : "s"} contain excessive links or contact information.`,
+      details: videoAudits
+        .filter((a) => a.issues.some((i) => i.code === "too_many_links" || i.code === "contact_info"))
+        .slice(0, 6)
+        .map((a) => a.title),
+      actions: [
+        "Keep only essential links (1–3) and put business contact details in the channel About section.",
+        "Avoid shortened/redirect links and off-platform payment or messaging redirects.",
+      ],
+    },
+    {
+      key: "sensitive",
+      label: "Community & sensitive topic cues",
+      status: checkStatus(sensitiveScore),
+      score: sensitiveScore,
+      summary:
+        sensitiveVideos.length === 0
+          ? "No sensitive-topic wording detected in stored metadata."
+          : `${sensitiveVideos.length} video${sensitiveVideos.length === 1 ? "" : "s"} contain words that may need manual review for advertiser-friendly guidelines.`,
+      details: sensitiveVideos.slice(0, 8).map((v) => `${v.title} (${v.matched.join(", ")})`),
+      actions: [
+        "Review flagged videos for violence, adult themes, profanity, gambling or other advertiser-friendly restrictions.",
+        "Ensure titles/descriptions accurately represent the content and follow YouTube Community Guidelines.",
+      ],
+    },
+  ];
+
+  const failedChecks = checks.filter((c) => c.status === "fail");
+  const warningChecks = checks.filter((c) => c.status === "warning");
+  const eligibility: MonetizationReport["eligibility"] =
+    failedChecks.length > 0 ? "high_risk" : warningChecks.length > 0 ? "needs_attention" : "likely_ok";
+  const readinessScore = clamp(
+    checks.reduce((sum, c) => sum + c.score, 0) / Math.max(1, checks.length),
+  );
+
+  const postMonetizationRisks: PostMonetizationRisk[] = [];
+  if (reusedLikelihood >= 30 || nearDupVideos.size > 0 || repeatedTemplatesTop.length > 0) {
+    postMonetizationRisks.push({
+      title: "Reused or repetitious uploads",
+      severity: reusedLikelihood >= 60 ? "high" : "medium",
+      explanation:
+        "YouTube reviews channels for reused, mass-produced or repetitious content. Uploading compilations, reposts or near-identical videos can cause monetization rejection or removal after approval.",
+      evidence: [
+        `Reused-content likelihood: ${reusedLikelihood}/100 (${reusedLevel})`,
+        ...(nearDupVideos.size ? [`${nearDupVideos.size} near-duplicate videos`] : []),
+        ...(repeatedTemplatesTop.length ? [`${repeatedTemplatesTop.length} repeated templates`] : []),
+        ...duplicatePairsTop.slice(0, 2).map((p) => `"${p.videoATitle}" ↔ "${p.videoBTitle}" (${p.reasons.join(", ")})`),
+      ],
+      action:
+        "Remove/transform flagged uploads, rewrite copied metadata and ensure every video adds original value.",
+    });
+  }
+  if (suspiciousAll.length > 0) {
+    postMonetizationRisks.push({
+      title: "Copyright / third-party content risk",
+      severity: suspiciousAll.some((s) => s.severity === "high") ? "high" : "medium",
+      explanation:
+        "Clips, compilations, movies/TV, music or reposted content can trigger copyright claims and reused-content reviews even after monetization is approved.",
+      evidence: [...suspiciousByCategory.entries()].map(([category, count]) => `${category}: ${count}`),
+      action:
+        "Use licensed/original footage and music; add substantial transformative commentary or remove the third-party content.",
+    });
+  }
+  if (spamVideos > 0) {
+    postMonetizationRisks.push({
+      title: "Misleading metadata or spam patterns",
+      severity: spamVideos / n > 0.3 ? "high" : "medium",
+      explanation:
+        "Misleading titles, thumbnails or descriptions, keyword stuffing, hidden characters and spammy links can lead to strikes, demonetization or removal of monetization.",
+      evidence: checks.find((c) => c.key === "misleading")?.details.slice(0, 5) ?? [],
+      action: "Make titles/thumbnails accurately match the video and clean spam formatting from metadata.",
+    });
+  }
+  if (shortDescriptionRatio >= 0.3) {
+    postMonetizationRisks.push({
+      title: "Thin or low-effort metadata",
+      severity: shortDescriptionRatio >= 0.6 ? "medium" : "low",
+      explanation:
+        "Very short or empty descriptions across many uploads can make content look low-effort or mass-produced.",
+      evidence: [`${shortDescriptions} of ${videos.length} videos have descriptions under 50 characters`],
+      action: "Write unique descriptions with context, chapters and a call to action for each video.",
+    });
+  }
+  if (channelCompletenessScore < 60) {
+    postMonetizationRisks.push({
+      title: "Incomplete channel profile",
+      severity: "low",
+      explanation:
+        "An incomplete channel profile reduces trust and can make review harder for YouTube's monetization team.",
+      evidence: checks.find((c) => c.key === "branding")?.details ?? [],
+      action: "Complete the channel description, keywords, avatar and banner before applying or expanding monetization.",
+    });
+  }
+  if (sensitiveVideos.length > 0) {
+    postMonetizationRisks.push({
+      title: "Sensitive or advertiser-unfriendly topic cues",
+      severity: "medium",
+      explanation:
+        "Certain topics can limit ads or require review. Repeated sensitive content can reduce monetization or cause post-approval policy issues.",
+      evidence: sensitiveVideos.slice(0, 5).map((v) => `${v.title}: ${v.matched.join(", ")}`),
+      action: "Review flagged videos against Community Guidelines and advertiser-friendly content rules.",
+    });
+  }
+
+  const policyWatchlist = [
+    "Do not delete and re-upload the same videos, or upload compilations/reposts without substantial original value.",
+    "Do not use misleading titles, thumbnails or descriptions that do not match the actual video.",
+    "Do not use copyrighted music, clips, movies or TV footage without permission or clear transformative commentary.",
+    "Do not buy views, subscribers, likes or use bots/artificial traffic.",
+    "Do not switch to unrelated, low-quality or mass-produced content after monetization.",
+    "Avoid excessive external links, contact spam, adult/violent content and Community Guidelines violations.",
+    "Keep metadata accurate — misleading changes after approval can trigger a policy review.",
+  ];
+
+  const monetizationReport: MonetizationReport = {
+    eligibility,
+    readinessScore,
+    summary:
+      eligibility === "high_risk"
+        ? `High monetization risk: ${failedChecks.map((c) => c.label).join(", ")}. Fix these before applying or expect review issues.`
+        : eligibility === "needs_attention"
+          ? `Needs attention: ${warningChecks.map((c) => c.label).join(", ")}. Address warnings to reduce rejection or post-monetization review risk.`
+          : "No major monetization policy red flags detected in stored metadata. YouTube's actual review also checks video/audio content, copyright and Community Guidelines.",
+    checks,
+    duplicatePairs: duplicatePairsTop,
+    repeatedTemplates: repeatedTemplatesTop,
+    suspiciousContent,
+    postMonetizationRisks,
+    policyWatchlist,
+  };
+
   return {
     generatedAt: new Date().toISOString(),
     overallContentScore,
@@ -774,5 +1304,6 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
     },
     coreIssues: uniqueIssues,
     boostOpportunities: topBoost,
+    monetizationReport,
   };
 }

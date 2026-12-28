@@ -12,6 +12,7 @@ import { loadChannelAudit } from "../services/channelAudit.js";
 import { activeTextModelName } from "../services/openai.js";
 import { loadTrendingKeywords } from "../services/trendingKeywords.js";
 import { logger } from "../lib/logger.js";
+import { sanitizeTags } from "../lib/tags.js";
 
 const router = Router();
 
@@ -120,6 +121,22 @@ router.post(
     const signals = {
       overallContentScore: audit.overallContentScore,
       monetization: audit.monetization,
+      monetizationReport: {
+        eligibility: audit.monetizationReport.eligibility,
+        readinessScore: audit.monetizationReport.readinessScore,
+        summary: audit.monetizationReport.summary,
+        checks: audit.monetizationReport.checks.map((c) => ({
+          key: c.key,
+          label: c.label,
+          status: c.status,
+          score: c.score,
+          summary: c.summary,
+          details: c.details.slice(0, 4),
+        })),
+        duplicatePairs: audit.monetizationReport.duplicatePairs.slice(0, 8),
+        suspiciousContent: audit.monetizationReport.suspiciousContent.slice(0, 12),
+        postMonetizationRisks: audit.monetizationReport.postMonetizationRisks,
+      },
       reusedContent: audit.reusedContent,
       unusualText: {
         affectedVideos: audit.unusualText.affectedVideos,
@@ -171,6 +188,7 @@ router.post(
     res.json({
       currentTags: video.tags,
       ...result,
+      tags: sanitizeTags(result.tags, 15),
       trending: trending?.keywords.slice(0, 12) ?? [],
     });
   }),

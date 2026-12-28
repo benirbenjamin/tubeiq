@@ -179,7 +179,7 @@ export default function OptimizationCenter() {
                   ) : (
                     <textarea
                       className="mt-1 w-full resize-y bg-transparent text-sm text-white outline-none"
-                      rows={2}
+                      rows={r.type.includes("description") ? 10 : 2}
                       value={editing[r.id] ?? r.suggestedValue ?? ""}
                       onChange={(e) => setEditing({ ...editing, [r.id]: e.target.value })}
                     />

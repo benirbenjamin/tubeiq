@@ -299,6 +299,11 @@ const descriptionSchema = z.object({
   keywords: z.array(z.string()),
 });
 
+const channelDescriptionSchema = z.object({
+  description: z.string(),
+  keywords: z.array(z.string()),
+});
+
 const keywordsSchema = z.object({
   keywords: z.array(
     z.object({
@@ -503,7 +508,10 @@ export const ai = {
       system: SYSTEM_BASE,
       prompt:
         "Analyze this YouTube channel. Provide qualitative insights; a separate deterministic engine " +
-        "computes numeric scores, so focus categoryNotes on WHY each area is strong or weak.\n\n" +
+        "computes numeric scores, so focus categoryNotes on WHY each area is strong or weak.\n" +
+        "IMPORTANT: For any recommendation with type 'description' or 'channel_description', suggestedValue " +
+        "MUST be the complete, ready-to-paste channel description text (real final copy, not an instruction, " +
+        "label, summary or placeholder).\n\n" +
         compactChannel(ctx),
       temperature: 0.5,
       maxTokens: 2500,
@@ -534,6 +542,8 @@ export const ai = {
       system: SYSTEM_BASE,
       prompt:
         `Analyze this video for SEO and growth. Return concrete recommendations.\n` +
+        `IMPORTANT: For any recommendation with type 'description', suggestedValue MUST be the complete ` +
+        `ready-to-paste YouTube description text (real final copy, not an instruction, label, guide title or placeholder).\n` +
         `Channel: ${channelCtx?.title ?? "unknown"} (${channelCtx?.nicheHint ?? "unknown niche"})\n` +
         JSON.stringify({
           title: video.title,
@@ -609,6 +619,25 @@ export const ai = {
         JSON.stringify(input),
       temperature: 0.7,
       maxTokens: 1600,
+      credits: 1,
+    });
+  },
+
+  async generateChannelDescription(userId: string, ctx: ChannelContext) {
+    return runStructured({
+      feature: "generateChannelDescription",
+      userId,
+      schema: channelDescriptionSchema,
+      schemaName: "channel_description",
+      system: SYSTEM_BASE,
+      prompt:
+        "Write a complete, ready-to-paste YouTube channel description (400–900 characters) for this channel. " +
+        "Explain who it helps, what topics/videos viewers get, posting style and a short call to action. " +
+        "Naturally include relevant keywords. Also suggest 5–10 channel keywords. Return the ACTUAL final " +
+        "description text, not instructions, labels, a summary or a placeholder.\n\n" +
+        compactChannel(ctx),
+      temperature: 0.6,
+      maxTokens: 1200,
       credits: 1,
     });
   },

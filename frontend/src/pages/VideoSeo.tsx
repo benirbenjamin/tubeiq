@@ -11,6 +11,28 @@ import { formatNumber } from "@/lib/utils";
 
 interface VideoOption { id: string; title: string }
 
+const BLOCKED_TAGS = new Set([
+  "add tags", "add tag", "addtags", "apply tags", "apply tag", "suggested tags", "suggested tag",
+  "tags", "tag", "keywords", "keyword", "add", "apply", "generate", "use", "save",
+]);
+
+function cleanTagList(input: string | string[]): string[] {
+  const list = Array.isArray(input) ? input : input.split(",");
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    const tag = String(raw ?? "").replace(/,/g, " ").replace(/\s+/g, " ").trim();
+    if (!tag || tag.length > 30) continue;
+    const key = tag.toLowerCase();
+    if (BLOCKED_TAGS.has(key) || /^(add|apply|use|load)\s+tags?$/i.test(key)) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= 15) break;
+  }
+  return out;
+}
+
 interface TrendingKeywordLite {
   keyword: string;
   searchVolume: number;
@@ -43,6 +65,8 @@ export default function VideoSeo() {
   const [editableDesc, setEditableDesc] = useState("");
   const [editableTags, setEditableTags] = useState("");
   const [trending, setTrending] = useState<TrendingKeywordLite[]>([]);
+  const [suggestedTags, setSuggestedTags] = useState<string[]>([]);
+  const [tagsLoading, setTagsLoading] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
@@ -61,17 +85,34 @@ export default function VideoSeo() {
   useEffect(() => {
     if (!activeId) return;
     setTrending([]);
+    setSuggestedTags([]);
+    if (!videoId) return;
+    let active = true;
+    setTagsLoading(true);
     (async () => {
       try {
-        const { data } = await api.get("/feed/keywords", {
-          params: { channelId: activeId, limit: 10 },
-        });
-        setTrending(data.keywords ?? []);
+        const { data } = await api.get("/feed/video-tags", { params: { videoId } });
+        if (!active) return;
+        setSuggestedTags(Array.isArray(data.suggestedTags) ? data.suggestedTags : []);
+        setTrending(
+          Array.isArray(data.keywords)
+            ? data.keywords.slice(0, 12).map((k: { keyword: string; searchVolume: number; opportunityScore?: number }) => ({
+                keyword: k.keyword,
+                searchVolume: k.searchVolume,
+                opportunityScore: k.opportunityScore,
+              }))
+            : [],
+        );
       } catch {
-        /* trending feed is optional here */
+        /* trending tags are optional here */
+      } finally {
+        if (active) setTagsLoading(false);
       }
     })();
-  }, [activeId]);
+    return () => {
+      active = false;
+    };
+  }, [activeId, videoId]);
 
   async function generate() {
     if (!videoId) return;
@@ -89,10 +130,19 @@ export default function VideoSeo() {
         setDescScore(data.score ?? null);
       } else {
         const { data } = await api.post("/ai/keywords", { videoId });
+        const cleanTags = cleanTagList(data.tags ?? []);
         setKeywords(data.keywords);
-        setTags(data.tags);
-        setEditableTags(data.tags.join(", "));
-        if (Array.isArray(data.trending) && data.trending.length) setTrending(data.trending);
+        setTags(cleanTags);
+        setEditableTags(cleanTags.join(", "));
+        if (Array.isArray(data.trending) && data.trending.length) {
+          setTrending(
+            data.trending.slice(0, 12).map((k: { keyword: string; searchVolume: number; opportunityScore?: number }) => ({
+              keyword: k.keyword,
+              searchVolume: k.searchVolume,
+              opportunityScore: k.opportunityScore,
+            })),
+          );
+        }
       }
       toast.success("Generated with AI");
     } catch (err) {
@@ -133,12 +183,27 @@ export default function VideoSeo() {
   }
 
   function mergeTags(...extras: string[]) {
-    return Array.from(
-      new Set([
-        ...editableTags.split(",").map((t) => t.trim()).filter(Boolean),
-        ...extras.map((e) => e.trim()).filter(Boolean),
-      ]),
-    ).slice(0, 15);
+    return cleanTagList([...editableTags.split(","), ...extras]);
+  }
+
+  function loadSuggestedTags() {
+    const finalTags = cleanTagList(suggestedTags);
+    if (!finalTags.length) {
+      toast.error("No suggested tags available yet — try refreshing or generating keywords.");
+      return;
+    }
+    setEditableTags(finalTags.join(", "));
+    toast.success(`Loaded ${finalTags.length} suggested tags for this video`);
+  }
+
+  async function applySuggestedTags() {
+    const finalTags = cleanTagList(suggestedTags);
+    if (!finalTags.length) {
+      toast.error("No suggested tags available yet.");
+      return;
+    }
+    setEditableTags(finalTags.join(", "));
+    await apply({ tags: finalTags });
   }
 
   function addTrendingToTags(keyword: string) {
@@ -302,13 +367,49 @@ export default function VideoSeo() {
         <Card>
           <CardTitle>Keywords & tags</CardTitle>
           <CardDescription>Search intent and relevance per keyword.</CardDescription>
+
+          {(suggestedTags.length > 0 || tagsLoading) && (
+            <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-semibold text-white">Trending tags for this video</p>
+                  <p className="text-xs text-muted-foreground">
+                    Based on this video's title, description and existing tags plus channel trending keywords.
+                  </p>
+                </div>
+                {tagsLoading ? (
+                  <Badge variant="outline">Loading…</Badge>
+                ) : (
+                  <Badge variant="success">{suggestedTags.length} final tags</Badge>
+                )}
+              </div>
+              {suggestedTags.length > 0 && (
+                <>
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {suggestedTags.map((t) => (
+                      <Badge key={t} variant="outline">{t}</Badge>
+                    ))}
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" onClick={loadSuggestedTags}>
+                      Load final tags
+                    </Button>
+                    <Button size="sm" variant="gradient" loading={busy} onClick={() => void applySuggestedTags()}>
+                      <Send size={14} /> Apply final tags
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {trending.length > 0 && (
             <div className="mt-4 rounded-xl border border-primary/30 bg-primary/10 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="text-sm font-semibold text-white">Trending keywords for your channel</p>
+                  <p className="text-sm font-semibold text-white">Trending keywords for this video</p>
                   <p className="text-xs text-muted-foreground">
-                    Estimated search demand from recent YouTube signals. Add to tags or apply directly to this video.
+                    Matched to this video's topic from estimated YouTube search demand. Add to tags or apply directly.
                   </p>
                 </div>
                 <Badge variant="purple">
@@ -328,7 +429,7 @@ export default function VideoSeo() {
                       onClick={() => addTrendingToTags(k.keyword)}
                       className="text-primary hover:underline"
                     >
-                      + Add
+                      Add to tags
                     </button>
                     <button
                       type="button"
@@ -364,7 +465,7 @@ export default function VideoSeo() {
               <div className="flex gap-2">
                 <Button
                   size="sm" variant="gradient" loading={busy}
-                  onClick={() => apply({ tags: editableTags.split(",").map((t) => t.trim()).filter(Boolean).slice(0, 15) })}
+                  onClick={() => apply({ tags: cleanTagList(editableTags) })}
                 >
                   <Send size={14} /> Apply tags
                 </Button>
@@ -372,7 +473,9 @@ export default function VideoSeo() {
                   {copied === editableTags ? <Check size={14} /> : <Copy size={14} />} Copy
                 </Button>
               </div>
-              <p className="text-xs text-muted-foreground">Suggested tags: {tags.join(", ")}</p>
+              {tags.length > 0 && (
+                <p className="text-xs text-muted-foreground">Suggested tags: {tags.join(", ")}</p>
+              )}
             </div>
           )}
         </Card>

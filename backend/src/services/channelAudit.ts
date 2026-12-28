@@ -57,6 +57,8 @@ export async function loadChannelAudit(channelId: string) {
     title: channel.title,
     description: channel.description,
     keywords: channel.keywords,
+    avatarUrl: channel.avatarUrl,
+    bannerUrl: channel.bannerUrl,
     subscriberCount: Number(channel.subscriberCount),
     videoCount: channel.videoCount,
     videos,

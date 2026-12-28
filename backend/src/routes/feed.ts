@@ -6,6 +6,7 @@ import { requireAuth, requireVerified } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { audit } from "../services/audit.js";
 import { parseKeywordList } from "../lib/keywords.js";
+import { sanitizeTags } from "../lib/tags.js";
 import { loadTrendingKeywords } from "../services/trendingKeywords.js";
 import { updateChannelMetadata, updateVideoMetadata } from "../services/youtube.js";
 
@@ -27,6 +28,70 @@ router.get(
     const limit = Math.min(50, Math.max(5, Number(req.query.limit ?? 25) || 25));
     const result = await loadTrendingKeywords(channel.id, limit);
     res.json(result);
+  }),
+);
+
+/** Trending tags tailored to a specific video's topic. */
+router.get(
+  "/video-tags",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const videoId = String(req.query.videoId ?? "");
+    if (!videoId) throw new HttpError(422, "videoId is required");
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: videoId, channel: { userId: req.user!.id } },
+      include: { channel: { select: { id: true } } },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    const feed = await loadTrendingKeywords(video.channelId, 50);
+    const videoTokens = new Set(
+      `${video.title} ${video.description ?? ""} ${video.tags.join(" ")}`
+        .toLowerCase()
+        .match(/[a-z0-9]{3,}/g) ?? [],
+    );
+    const videoRelevance = (keyword: string) => {
+      const words = keyword
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+      if (!words.length) return 0;
+      const hits = words.filter((w) => videoTokens.has(w)).length;
+      return Math.round((hits / words.length) * 100);
+    };
+
+    const ranked = feed.keywords
+      .map((k) => ({ ...k, videoRelevance: videoRelevance(k.keyword) }))
+      .filter((k) => k.videoRelevance > 0 && k.keyword.length <= 30)
+      .sort(
+        (a, b) =>
+          b.videoRelevance * 1.5 + b.opportunityScore - (a.videoRelevance * 1.5 + a.opportunityScore),
+      )
+      .slice(0, 15);
+
+    const fallback = feed.keywords
+      .filter((k) => k.keyword.length <= 30)
+      .slice(0, 8)
+      .map((k) => ({ ...k, videoRelevance: 0 }));
+    const keywords = ranked.length ? ranked : fallback;
+
+    const existingTags = sanitizeTags(video.tags, 15);
+    const existingKeys = new Set(existingTags.map((t) => t.toLowerCase()));
+    const newTags = sanitizeTags(
+      keywords
+        .map((k) => k.keyword)
+        .filter((k) => !existingKeys.has(k.toLowerCase())),
+      15,
+    );
+    const suggestedTags = sanitizeTags([...existingTags.slice(0, 10), ...newTags], 15);
+
+    res.json({
+      videoId: video.id,
+      currentTags: video.tags,
+      suggestedTags,
+      newTags,
+      keywords,
+    });
   }),
 );
 
@@ -74,16 +139,12 @@ router.post(
       });
       if (!video) throw new HttpError(404, "Video not found");
 
-      const clean: string[] = requested
-        .map((k) => k.toLowerCase())
-        .filter((k) => k.length <= 30);
+      const clean = sanitizeTags(requested, 15);
       if (!clean.length) {
         throw new HttpError(422, "Video tags must be 30 characters or fewer.");
       }
 
-      const merged = Array.from(
-        new Set([...clean, ...video.tags.map((t) => t.trim()).filter(Boolean)]),
-      ).slice(0, 15);
+      const merged = sanitizeTags([...clean, ...video.tags], 15);
       if (JSON.stringify(merged) === JSON.stringify(video.tags)) {
         return res.json({ ok: true, unchanged: true, tags: merged });
       }
