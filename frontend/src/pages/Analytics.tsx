@@ -108,7 +108,7 @@ const ranges = [
   { label: "365 days", value: 365 },
 ];
 
-export default function Analytics() {
+export default function Analytics({ focus }: { focus?: "timing" } = {}) {
   const { channels, activeId, setActiveId, loading } = useChannels();
   const [range, setRange] = useState(28);
   const [data, setData] = useState<AnalyticsData | null>(null);
@@ -140,8 +140,14 @@ export default function Analytics() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-white">Analytics</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Real metrics from YouTube Analytics.</p>
+          <h1 className="text-2xl font-bold text-white">
+            {focus === "timing" ? "Upload Timing & View Likelihood" : "Analytics"}
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {focus === "timing"
+              ? "Best upload times, audience-active days and view-likelihood analysis from your channel data."
+              : "Real metrics from YouTube Analytics."}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <ChannelSelector channels={channels} activeId={activeId} onChange={setActiveId} />

@@ -21,6 +21,7 @@ import {
   MessageSquare,
   SlidersHorizontal,
   TrendingUp,
+  CalendarClock,
   X,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -31,10 +32,11 @@ const items = [
   { to: "/dashboard", label: "Overview", icon: LayoutDashboard },
   { to: "/analyzer", label: "Channel Analyzer", icon: Activity },
   { to: "/videos", label: "My Videos", icon: Video },
-  { to: "/audit", label: "Content Audit", icon: ShieldAlert },
+  { to: "/audit", label: "Monetization Audit", icon: ShieldAlert },
   { to: "/comments", label: "Comments", icon: MessageSquare },
   { to: "/seo", label: "Video SEO", icon: Search },
   { to: "/feed", label: "Keyword Feed", icon: TrendingUp },
+  { to: "/upload-times", label: "Upload Timing", icon: CalendarClock },
   { to: "/thumbnails", label: "Thumbnail Studio", icon: Image },
   { to: "/ideas", label: "Content Ideas", icon: Lightbulb },
   { to: "/calendar", label: "Content Calendar", icon: CalendarDays },

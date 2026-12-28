@@ -73,6 +73,7 @@ export default function App() {
         <Route path="videos" element={<MyVideos />} />
         <Route path="videos/:id" element={<VideoDetail />} />
         <Route path="audit" element={<ContentAudit />} />
+        <Route path="monetization" element={<ContentAudit />} />
         <Route path="comments" element={<Comments />} />
         <Route path="seo" element={<VideoSeo />} />
         <Route path="feed" element={<KeywordFeed />} />
@@ -82,6 +83,7 @@ export default function App() {
         <Route path="competitors" element={<CompetitorAnalysis />} />
         <Route path="optimization" element={<OptimizationCenter />} />
         <Route path="analytics" element={<Analytics />} />
+        <Route path="upload-times" element={<Analytics focus="timing" />} />
         <Route path="channels" element={<ConnectedChannels />} />
         <Route path="channel-settings" element={<ChannelSettings />} />
         <Route path="subscription" element={<Subscription />} />
