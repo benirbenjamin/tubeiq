@@ -291,6 +291,22 @@ export interface AnalyticsRow {
   impressionsCtr?: number;
 }
 
+function mapAnalyticsRows(data: {
+  columnHeaders?: Array<{ name?: string | null }> | null;
+  rows?: unknown[][] | null;
+}): AnalyticsRow[] {
+  const headers = (data.columnHeaders ?? []).map((h) => h.name ?? "");
+  return (data.rows ?? []).map((row) => {
+    const rec: Record<string, unknown> = {};
+    headers.forEach((h, i) => {
+      if (h) rec[h] = row[i];
+    });
+    // YouTube Analytics returns the date dimension as "day".
+    if (typeof rec.day === "string" && !rec.date) rec.date = rec.day;
+    return rec as unknown as AnalyticsRow;
+  });
+}
+
 export async function fetchChannelAnalytics(
   connectionId: string,
   channelYoutubeId: string,
@@ -300,11 +316,8 @@ export async function fetchChannelAnalytics(
   try {
     const auth = await getAuthedClient(connectionId);
     const analytics = google.youtubeAnalytics({ version: "v2", auth });
-    const { data } = await analytics.reports.query({
-      ids: `channel==${channelYoutubeId}`,
-      startDate: ymd(start),
-      endDate: ymd(end),
-      metrics: [
+    const metricSets = [
+      [
         "views",
         "estimatedMinutesWatched",
         "averageViewDuration",
@@ -313,19 +326,42 @@ export async function fetchChannelAnalytics(
         "subscribersLost",
         "likes",
         "comments",
-      ].join(","),
-      dimensions: "day",
-      sort: "day",
-    });
+      ],
+      ["views", "estimatedMinutesWatched", "subscribersGained", "subscribersLost"],
+      ["views"],
+    ];
+    let lastErr: unknown;
+    const dayMs = 86_400_000;
 
-    const headers = (data.columnHeaders ?? []).map((h) => h.name);
-    return (data.rows ?? []).map((row) => {
-      const rec: Record<string, number | string> = {};
-      headers.forEach((h, i) => {
-        if (h) rec[h] = row[i] as number | string;
-      });
-      return rec as unknown as AnalyticsRow;
-    });
+    for (const metrics of metricSets) {
+      try {
+        const all: AnalyticsRow[] = [];
+        let cursor = start.getTime();
+        const endMs = end.getTime();
+        // Keep each request <= 150 days so maxResults (200) never truncates rows.
+        while (cursor <= endMs) {
+          const chunkEndMs = Math.min(endMs, cursor + 149 * dayMs);
+          const { data } = await analytics.reports.query({
+            ids: `channel==${channelYoutubeId}`,
+            startDate: ymd(new Date(cursor)),
+            endDate: ymd(new Date(chunkEndMs)),
+            metrics: metrics.join(","),
+            dimensions: "day",
+            sort: "day",
+            maxResults: 200,
+          });
+          all.push(...mapAnalyticsRows(data));
+          if (chunkEndMs >= endMs) break;
+          cursor = chunkEndMs + dayMs;
+        }
+        return all;
+      } catch (err) {
+        lastErr = err;
+        logger.warn({ err, metrics }, "Channel analytics query failed; trying fallback metrics");
+      }
+    }
+    logger.warn({ err: lastErr }, "Channel analytics unavailable");
+    return null;
   } catch (err) {
     logger.warn({ err }, "Channel analytics unavailable");
     return null;
@@ -343,11 +379,8 @@ export async function fetchVideoAnalytics(
   try {
     const auth = await getAuthedClient(connectionId);
     const analytics = google.youtubeAnalytics({ version: "v2", auth });
-    const { data } = await analytics.reports.query({
-      ids: `channel==${channelYoutubeId}`,
-      startDate: ymd(start),
-      endDate: ymd(end),
-      metrics: [
+    const metricSets = [
+      [
         "views",
         "estimatedMinutesWatched",
         "averageViewDuration",
@@ -358,22 +391,108 @@ export async function fetchVideoAnalytics(
         "comments",
         "impressions",
         "impressionsCtr",
-      ].join(","),
-      dimensions: "video,day",
-      filters: `video==${videoIds.join(",")}`,
-      maxResults: 200,
-    });
-
-    const headers = (data.columnHeaders ?? []).map((h) => h.name);
-    return (data.rows ?? []).map((row) => {
-      const rec: Record<string, number | string> = {};
-      headers.forEach((h, i) => {
-        if (h) rec[h] = row[i] as number | string;
-      });
-      return rec as unknown as AnalyticsRow;
-    });
+      ],
+      [
+        "views",
+        "estimatedMinutesWatched",
+        "averageViewDuration",
+        "averageViewPercentage",
+        "subscribersGained",
+        "subscribersLost",
+        "likes",
+        "comments",
+      ],
+      ["views"],
+    ];
+    let lastErr: unknown;
+    for (const metrics of metricSets) {
+      try {
+        const { data } = await analytics.reports.query({
+          ids: `channel==${channelYoutubeId}`,
+          startDate: ymd(start),
+          endDate: ymd(end),
+          metrics: metrics.join(","),
+          dimensions: "video,day",
+          filters: `video==${videoIds.join(",")}`,
+          maxResults: 200,
+        });
+        return mapAnalyticsRows(data);
+      } catch (err) {
+        lastErr = err;
+        logger.warn({ err, metrics }, "Video analytics query failed; trying fallback metrics");
+      }
+    }
+    logger.warn({ err: lastErr }, "Video analytics unavailable");
+    return [];
   } catch (err) {
     logger.warn({ err }, "Video analytics unavailable");
+    return [];
+  }
+}
+
+/**
+ * Per-video totals for the selected date range (dimensions=video, no day).
+ * Used by the Analytics page so period views/CTR/retention always populate
+ * even when daily video rows are large.
+ */
+export async function fetchVideoAggregateAnalytics(
+  connectionId: string,
+  channelYoutubeId: string,
+  videoIds: string[],
+  start: Date,
+  end: Date,
+): Promise<AnalyticsRow[]> {
+  if (!videoIds.length) return [];
+  try {
+    const auth = await getAuthedClient(connectionId);
+    const analytics = google.youtubeAnalytics({ version: "v2", auth });
+    const metricSets = [
+      [
+        "views",
+        "estimatedMinutesWatched",
+        "averageViewDuration",
+        "averageViewPercentage",
+        "subscribersGained",
+        "subscribersLost",
+        "likes",
+        "comments",
+        "impressions",
+        "impressionsCtr",
+      ],
+      [
+        "views",
+        "estimatedMinutesWatched",
+        "averageViewDuration",
+        "averageViewPercentage",
+        "subscribersGained",
+        "subscribersLost",
+        "likes",
+        "comments",
+      ],
+      ["views"],
+    ];
+    let lastErr: unknown;
+    for (const metrics of metricSets) {
+      try {
+        const { data } = await analytics.reports.query({
+          ids: `channel==${channelYoutubeId}`,
+          startDate: ymd(start),
+          endDate: ymd(end),
+          metrics: metrics.join(","),
+          dimensions: "video",
+          filters: `video==${videoIds.join(",")}`,
+          maxResults: 200,
+        });
+        return mapAnalyticsRows(data);
+      } catch (err) {
+        lastErr = err;
+        logger.warn({ err, metrics }, "Video aggregate analytics query failed; trying fallback metrics");
+      }
+    }
+    logger.warn({ err: lastErr }, "Video aggregate analytics unavailable");
+    return [];
+  } catch (err) {
+    logger.warn({ err }, "Video aggregate analytics unavailable");
     return [];
   }
 }

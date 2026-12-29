@@ -9,6 +9,7 @@ export interface AuditIssue {
   severity: Severity;
   message: string;
   fix: string;
+  videoId?: string;
 }
 
 export interface ScorePart {
@@ -468,6 +469,9 @@ export interface AuditChannelInput {
   bannerUrl?: string | null;
   subscriberCount: number;
   videoCount: number;
+  watchHoursLast12m?: number | null;
+  shortsViewsLast90d?: number | null;
+  validPublicUploadsLast90d?: number | null;
   videos: AuditVideoInput[];
   analytics?: {
     averageViewPercentage?: number | null;
@@ -478,6 +482,7 @@ export interface AuditChannelInput {
 
 export interface VideoAudit {
   videoId: string;
+  youtubeId: string;
   title: string;
   score: number;
   descriptionScore: DescriptionScore;
@@ -532,6 +537,36 @@ export interface PostMonetizationRisk {
   action: string;
 }
 
+export interface MonetizationRequirement {
+  key: string;
+  label: string;
+  required: string;
+  current: string;
+  met: boolean | null;
+  note: string;
+}
+
+export interface MonetizationRequirements {
+  estimatedStatus: "full_eligible" | "early_access_eligible" | "not_eligible" | "needs_data";
+  statusLabel: string;
+  statusNote: string;
+  subscribers: number;
+  watchHoursLast12m: number | null;
+  shortsViewsLast90d: number | null;
+  validPublicUploadsLast90d: number;
+  full: {
+    eligible: boolean | null;
+    requirements: MonetizationRequirement[];
+    shortfalls: string[];
+  };
+  earlyAccess: {
+    eligible: boolean | null;
+    requirements: MonetizationRequirement[];
+    shortfalls: string[];
+  };
+  manualChecklist: string[];
+}
+
 export interface MonetizationReport {
   eligibility: "likely_ok" | "needs_attention" | "high_risk";
   readinessScore: number;
@@ -575,6 +610,7 @@ export interface ChannelAudit {
   coreIssues: AuditIssue[];
   boostOpportunities: Array<{ videoId: string; title: string; reason: string; action: string }>;
   monetizationReport: MonetizationReport;
+  monetizationRequirements: MonetizationRequirements;
 }
 
 function titleIssuesFor(title: string): AuditIssue[] {
@@ -629,6 +665,7 @@ export function auditVideo(video: AuditVideoInput): VideoAudit {
   const score = clamp(Math.round(descriptionScore.score * 0.6 + (100 - Math.min(100, penalty)) * 0.4));
   return {
     videoId: video.id,
+    youtubeId: video.youtubeId,
     title: video.title,
     score,
     descriptionScore,
@@ -999,7 +1036,7 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
   for (const audit of videoAudits) {
     for (const issue of audit.issues) {
       if (["unusual_characters", "misleading_claim", "keyword_stuffing", "keyword_stuffing"].includes(issue.code) || issue.severity === "high") {
-        coreIssues.push({ ...issue, message: `${audit.title}: ${issue.message}` });
+        coreIssues.push({ ...issue, videoId: audit.videoId, message: `${audit.title}: ${issue.message}` });
       }
     }
   }
@@ -1277,6 +1314,222 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
     policyWatchlist,
   };
 
+  // --- Monetization eligibility requirements (YouTube Partner Program) -----
+  const subscribers = channel.subscriberCount;
+  const watchHours = channel.watchHoursLast12m ?? null;
+  const shortsViews = channel.shortsViewsLast90d ?? null;
+  const uploadsLast90d = channel.validPublicUploadsLast90d ?? 0;
+  const policyRisk = monetizationReport.eligibility === "high_risk";
+  const orMet = (a: boolean | null, b: boolean | null): boolean | null =>
+    a === true || b === true ? true : a === false && b === false ? false : null;
+
+  const fullSubsMet = subscribers >= 1000;
+  const fullWatchMet = watchHours == null ? null : watchHours >= 4000;
+  const fullShortsMet = shortsViews == null ? null : shortsViews >= 10_000_000;
+  const fullContentMet = orMet(fullWatchMet, fullShortsMet);
+  const fullRaw: boolean | null = !fullSubsMet ? false : fullContentMet;
+  const fullEligible: boolean | null = policyRisk ? false : fullRaw;
+
+  const earlySubsMet = subscribers >= 500;
+  const earlyUploadsMet = uploadsLast90d >= 3;
+  const earlyWatchMet = watchHours == null ? null : watchHours >= 3000;
+  const earlyShortsMet = shortsViews == null ? null : shortsViews >= 3_000_000;
+  const earlyContentMet = orMet(earlyWatchMet, earlyShortsMet);
+  const earlyRaw: boolean | null =
+    !earlySubsMet || !earlyUploadsMet ? false : earlyContentMet;
+  const earlyEligible: boolean | null = policyRisk ? false : earlyRaw;
+
+  const policyRequirement: MonetizationRequirement = {
+    key: "policy",
+    label: "Channel policy & originality",
+    required: "No active Community Guidelines strikes, no reused/misleading content issues",
+    current:
+      monetizationReport.eligibility === "high_risk"
+        ? "High-risk policy issues detected in the audit"
+        : monetizationReport.eligibility === "needs_attention"
+          ? "Policy warnings detected in the audit"
+          : "No major policy risks detected in stored metadata",
+    met: policyRisk ? false : monetizationReport.eligibility === "needs_attention" ? null : true,
+    note: "Review the monetization policy report above and confirm strikes in YouTube Studio.",
+  };
+
+  const watchCurrent =
+    watchHours != null
+      ? `${Math.round(watchHours).toLocaleString()} watch hours (last 12 months)`
+      : "Watch hours unavailable — sync YouTube Analytics";
+  const shortsCurrent =
+    shortsViews != null
+      ? `${Math.round(shortsViews).toLocaleString()} Shorts views (last 90 days)`
+      : "Shorts views unavailable — sync YouTube Analytics";
+
+  const fullRequirements: MonetizationRequirement[] = [
+    {
+      key: "subscribers",
+      label: "Subscribers",
+      required: "1,000 subscribers",
+      current: `${subscribers.toLocaleString()} subscribers`,
+      met: fullSubsMet,
+      note: fullSubsMet
+        ? "Meets the subscriber requirement."
+        : `Need ${(1000 - subscribers).toLocaleString()} more subscribers.`,
+    },
+    {
+      key: "watch_or_shorts",
+      label: "Watch time or Shorts views",
+      required:
+        "4,000 valid public watch hours in the last 12 months OR 10,000,000 valid public Shorts views in the last 90 days",
+      current: `${watchCurrent}; ${shortsCurrent}`,
+      met: fullContentMet,
+      note:
+        fullContentMet === true
+          ? "Meets at least one of the watch-time / Shorts requirements."
+          : fullContentMet === false
+            ? "Neither watch-time nor Shorts threshold met yet."
+            : "Not enough analytics data to confirm — sync analytics.",
+    },
+    policyRequirement,
+  ];
+
+  const earlyRequirements: MonetizationRequirement[] = [
+    {
+      key: "subscribers",
+      label: "Subscribers",
+      required: "500 subscribers (early access)",
+      current: `${subscribers.toLocaleString()} subscribers`,
+      met: earlySubsMet,
+      note: earlySubsMet
+        ? "Meets the early-access subscriber requirement."
+        : `Need ${(500 - subscribers).toLocaleString()} more subscribers.`,
+    },
+    {
+      key: "uploads",
+      label: "Recent public uploads",
+      required: "3 valid public uploads in the last 90 days",
+      current: `${uploadsLast90d} valid public upload${uploadsLast90d === 1 ? "" : "s"} in the last 90 days`,
+      met: earlyUploadsMet,
+      note: earlyUploadsMet
+        ? "Meets the recent-upload requirement."
+        : `Upload ${Math.max(0, 3 - uploadsLast90d)} more public video${Math.max(0, 3 - uploadsLast90d) === 1 ? "" : "s"} in the next 90 days.`,
+    },
+    {
+      key: "watch_or_shorts",
+      label: "Watch time or Shorts views",
+      required:
+        "3,000 valid public watch hours in the last 12 months OR 3,000,000 valid public Shorts views in the last 90 days",
+      current: `${watchCurrent}; ${shortsCurrent}`,
+      met: earlyContentMet,
+      note:
+        earlyContentMet === true
+          ? "Meets at least one early-access watch-time / Shorts requirement."
+          : earlyContentMet === false
+            ? "Neither early-access watch-time nor Shorts threshold met yet."
+            : "Not enough analytics data to confirm — sync analytics.",
+    },
+    policyRequirement,
+  ];
+
+  const fullShortfalls: string[] = [];
+  if (!fullSubsMet) {
+    fullShortfalls.push(
+      `Need ${(1000 - subscribers).toLocaleString()} more subscribers (currently ${subscribers.toLocaleString()}).`,
+    );
+  }
+  if (fullContentMet === false) {
+    if (watchHours != null) {
+      fullShortfalls.push(
+        `Need ${Math.max(0, Math.ceil(4000 - watchHours)).toLocaleString()} more valid public watch hours in the last 12 months.`,
+      );
+    }
+    if (shortsViews != null) {
+      fullShortfalls.push(
+        `Or need ${Math.max(0, 10_000_000 - shortsViews).toLocaleString()} more valid public Shorts views in the last 90 days.`,
+      );
+    }
+  } else if (fullContentMet === null) {
+    fullShortfalls.push("Sync YouTube Analytics to measure watch hours and Shorts views accurately.");
+  }
+  if (policyRisk) {
+    fullShortfalls.push("Fix high-risk policy issues in the monetization report before applying.");
+  }
+
+  const earlyShortfalls: string[] = [];
+  if (!earlySubsMet) {
+    earlyShortfalls.push(
+      `Need ${(500 - subscribers).toLocaleString()} more subscribers for early access (currently ${subscribers.toLocaleString()}).`,
+    );
+  }
+  if (!earlyUploadsMet) {
+    earlyShortfalls.push(
+      `Need ${Math.max(0, 3 - uploadsLast90d)} more valid public upload${Math.max(0, 3 - uploadsLast90d) === 1 ? "" : "s"} in the last 90 days.`,
+    );
+  }
+  if (earlyContentMet === false) {
+    if (watchHours != null) {
+      earlyShortfalls.push(
+        `Need ${Math.max(0, Math.ceil(3000 - watchHours)).toLocaleString()} more valid public watch hours in the last 12 months.`,
+      );
+    }
+    if (shortsViews != null) {
+      earlyShortfalls.push(
+        `Or need ${Math.max(0, 3_000_000 - shortsViews).toLocaleString()} more valid public Shorts views in the last 90 days.`,
+      );
+    }
+  } else if (earlyContentMet === null) {
+    earlyShortfalls.push("Sync YouTube Analytics to measure early-access watch hours / Shorts views.");
+  }
+  if (policyRisk) {
+    earlyShortfalls.push("Resolve high-risk policy issues before monetization review.");
+  }
+
+  let estimatedStatus: MonetizationRequirements["estimatedStatus"];
+  let statusLabel: string;
+  let statusNote: string;
+  if (fullEligible === true) {
+    estimatedStatus = "full_eligible";
+    statusLabel = "Likely eligible for full monetization";
+    statusNote =
+      "Your stored channel data meets the main YouTube Partner Program thresholds (1,000 subscribers + watch hours/Shorts). Final approval also requires Community Guidelines compliance, AdSense, 2FA and YouTube review.";
+  } else if (earlyEligible === true) {
+    estimatedStatus = "early_access_eligible";
+    statusLabel = "Likely eligible for early access";
+    statusNote =
+      "Your channel meets the early-access thresholds (500 subscribers, 3 public uploads and watch time/Shorts). Full monetization needs 1,000 subscribers + 4,000 watch hours or 10M Shorts views.";
+  } else if (fullEligible === false && earlyEligible === false) {
+    estimatedStatus = "not_eligible";
+    statusLabel = "Not yet eligible based on stored data";
+    statusNote =
+      "Complete the unmet requirements below. YouTube also requires no active Community Guidelines strikes, a linked AdSense account, 2-Step Verification and an eligible country.";
+  } else {
+    estimatedStatus = "needs_data";
+    statusLabel = "Cannot confirm yet — analytics data missing";
+    statusNote =
+      "Subscriber/upload data is available, but watch hours or Shorts views are missing. Click Sync analytics in Analytics to fetch real YouTube Analytics data.";
+  }
+
+  const monetizationRequirements: MonetizationRequirements = {
+    estimatedStatus,
+    statusLabel,
+    statusNote,
+    subscribers,
+    watchHoursLast12m: watchHours,
+    shortsViewsLast90d: shortsViews,
+    validPublicUploadsLast90d: uploadsLast90d,
+    full: { eligible: fullEligible, requirements: fullRequirements, shortfalls: fullShortfalls },
+    earlyAccess: {
+      eligible: earlyEligible,
+      requirements: earlyRequirements,
+      shortfalls: earlyShortfalls,
+    },
+    manualChecklist: [
+      "Confirm there are no active Community Guidelines strikes in YouTube Studio → Channel → Community Guidelines.",
+      "Link your AdSense for YouTube account and complete AdSense verification.",
+      "Enable 2-Step Verification on your Google account.",
+      "Make sure you live in a country/region where the YouTube Partner Program is available.",
+      "Follow YouTube channel monetization policies and avoid reused, misleading or mass-produced content.",
+      "YouTube does not expose live monetization approval status to TubeIQ — check YouTube Studio → Earn for your official status.",
+    ],
+  };
+
   return {
     generatedAt: new Date().toISOString(),
     overallContentScore,
@@ -1305,5 +1558,6 @@ export function computeChannelAudit(channel: AuditChannelInput): ChannelAudit {
     coreIssues: uniqueIssues,
     boostOpportunities: topBoost,
     monetizationReport,
+    monetizationRequirements,
   };
 }

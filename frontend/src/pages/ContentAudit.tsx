@@ -10,6 +10,8 @@ import {
   ShieldAlert,
   Sparkles,
   TrendingUp,
+  Play,
+  X,
 } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { useChannels } from "@/hooks/useChannels";
@@ -26,6 +28,7 @@ interface Issue {
   severity: Severity;
   message: string;
   fix: string;
+  videoId?: string;
 }
 
 interface ScorePart {
@@ -38,6 +41,7 @@ interface ScorePart {
 
 interface VideoAudit {
   videoId: string;
+  youtubeId: string;
   title: string;
   score: number;
   descriptionScore: { score: number; breakdown: ScorePart[]; issues: Issue[]; suggestions: string[] };
@@ -92,6 +96,36 @@ interface PostMonetizationRisk {
   action: string;
 }
 
+interface MonetizationRequirement {
+  key: string;
+  label: string;
+  required: string;
+  current: string;
+  met: boolean | null;
+  note: string;
+}
+
+interface MonetizationRequirements {
+  estimatedStatus: "full_eligible" | "early_access_eligible" | "not_eligible" | "needs_data";
+  statusLabel: string;
+  statusNote: string;
+  subscribers: number;
+  watchHoursLast12m: number | null;
+  shortsViewsLast90d: number | null;
+  validPublicUploadsLast90d: number;
+  full: {
+    eligible: boolean | null;
+    requirements: MonetizationRequirement[];
+    shortfalls: string[];
+  };
+  earlyAccess: {
+    eligible: boolean | null;
+    requirements: MonetizationRequirement[];
+    shortfalls: string[];
+  };
+  manualChecklist: string[];
+}
+
 interface MonetizationReport {
   eligibility: "likely_ok" | "needs_attention" | "high_risk";
   readinessScore: number;
@@ -135,6 +169,7 @@ interface ChannelAudit {
   coreIssues: Issue[];
   boostOpportunities: Array<{ videoId: string; title: string; reason: string; action: string }>;
   monetizationReport: MonetizationReport;
+  monetizationRequirements: MonetizationRequirements;
 }
 
 interface AiAudit {
@@ -171,6 +206,12 @@ export default function ContentAudit() {
   const [fetching, setFetching] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [applyBusy, setApplyBusy] = useState(false);
+  const [fixBusy, setFixBusy] = useState<string | null>(null);
+  const [reviewVideo, setReviewVideo] = useState<{
+    videoId: string;
+    youtubeId: string;
+    title: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     if (!activeId) return;
@@ -251,6 +292,38 @@ export default function ContentAudit() {
     }
   }
 
+  async function quickFix(fixType: "channel_branding" | "video_metadata", videoId?: string) {
+    if (!activeId) return;
+    const label =
+      fixType === "channel_branding"
+        ? "Rewrite channel description and keywords with AI?"
+        : "Rewrite this video's title, description and tags with AI?";
+    if (!confirm(`${label}\n\nThis updates YouTube after you confirm.`)) return;
+    const key = `${fixType}:${videoId ?? ""}`;
+    setFixBusy(key);
+    try {
+      const { data } = await api.post<{ message?: string }>(
+        `/channels/${activeId}/audit/quick-fix`,
+        { fixType, videoId, approved: true },
+      );
+      toast.success(data.message ?? "Quick fix applied");
+      await load();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setFixBusy(null);
+    }
+  }
+
+  function openReview(videoId: string) {
+    const v = audit?.videoAudits.find((x) => x.videoId === videoId);
+    if (!v?.youtubeId) {
+      toast.error("Video preview unavailable");
+      return;
+    }
+    setReviewVideo({ videoId: v.videoId, youtubeId: v.youtubeId, title: v.title });
+  }
+
   if (loading) return <Spinner />;
   if (!channels.length) {
     return (
@@ -265,6 +338,11 @@ export default function ContentAudit() {
 
   const risk = audit?.monetization.riskLevel ?? "low";
   const reused = audit?.reusedContent.level ?? "low";
+  const videoById = new Map((audit?.videoAudits ?? []).map((v) => [v.videoId, v]));
+  const flaggedVideos = (audit?.videoAudits ?? [])
+    .filter((v) => v.issues.length > 0 || v.score < 70)
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 12);
 
   return (
     <div className="space-y-6">
@@ -330,6 +408,161 @@ export default function ContentAudit() {
               Apply updates your channel branding and up to 6 flagged videos on YouTube after confirmation.
             </span>
           </div>
+
+          {audit.monetizationRequirements && (
+            <Card>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <CardTitle>Monetization status &amp; requirements</CardTitle>
+                  <CardDescription className="mt-1">
+                    Estimated from your stored channel data. YouTube does not expose live monetization approval status to TubeIQ — confirm in YouTube Studio → Earn.
+                  </CardDescription>
+                </div>
+                <Badge
+                  variant={
+                    audit.monetizationRequirements.estimatedStatus === "full_eligible"
+                      ? "success"
+                      : audit.monetizationRequirements.estimatedStatus === "early_access_eligible"
+                        ? "default"
+                        : audit.monetizationRequirements.estimatedStatus === "not_eligible"
+                          ? "danger"
+                          : "warning"
+                  }
+                >
+                  {audit.monetizationRequirements.statusLabel}
+                </Badge>
+              </div>
+              <p className="mt-3 text-sm text-foreground/85">
+                {audit.monetizationRequirements.statusNote}
+              </p>
+
+              <div className="mt-4 grid gap-4 lg:grid-cols-2">
+                {([
+                  { key: "full", title: "Full monetization requirements", data: audit.monetizationRequirements.full },
+                  { key: "early", title: "Early access requirements", data: audit.monetizationRequirements.earlyAccess },
+                ] as const).map(({ key, title, data }) => (
+                  <div key={key} className="rounded-xl border border-border bg-background/40 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold text-white">{title}</p>
+                      <Badge
+                        variant={
+                          data.eligible === true ? "success" : data.eligible === false ? "danger" : "warning"
+                        }
+                      >
+                        {data.eligible === true ? "likely met" : data.eligible === false ? "not met" : "needs data"}
+                      </Badge>
+                    </div>
+                    <div className="mt-3 space-y-3">
+                      {data.requirements.map((r) => (
+                        <div key={r.key} className="text-xs">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <span className="flex items-center gap-1.5 font-medium text-white">
+                              {r.met === true ? (
+                                <CheckCircle2 size={14} className="shrink-0 text-emerald-400" />
+                              ) : r.met === false ? (
+                                <AlertTriangle size={14} className="shrink-0 text-red-400" />
+                              ) : (
+                                <AlertTriangle size={14} className="shrink-0 text-amber-400" />
+                              )}
+                              {r.label}
+                            </span>
+                            <span className="text-muted-foreground">{r.current}</span>
+                          </div>
+                          <p className="mt-0.5 pl-5 text-[11px] text-muted-foreground">
+                            Required: {r.required}
+                          </p>
+                          <p className="pl-5 text-[11px] text-foreground/70">{r.note}</p>
+                        </div>
+                      ))}
+                    </div>
+                    {data.shortfalls.length > 0 && (
+                      <div className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+                          What is missing
+                        </p>
+                        <ul className="mt-1 list-disc space-y-1 pl-4 text-[11px] text-foreground/80">
+                          {data.shortfalls.map((s, i) => (
+                            <li key={i}>{s}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-4 rounded-xl border border-border bg-background/40 p-4">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Manual checks required by YouTube
+                </h4>
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-foreground/80">
+                  {audit.monetizationRequirements.manualChecklist.map((item, i) => (
+                    <li key={i}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            </Card>
+          )}
+
+          <Card>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <CardTitle>Quick fixes</CardTitle>
+                <CardDescription className="mt-1">
+                  One-click AI rewrites for metadata issues. Reused footage or copyright content cannot be auto-fixed — use Watch to review and remove/transform it manually.
+                </CardDescription>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="gradient"
+                  loading={fixBusy === "channel_branding:"}
+                  onClick={() => void quickFix("channel_branding")}
+                >
+                  Quick fix channel profile
+                </Button>
+                <Button size="sm" variant="outline" loading={applyBusy} onClick={() => void applyAll()}>
+                  Fix all flagged
+                </Button>
+              </div>
+            </div>
+            {flaggedVideos.length > 0 ? (
+              <div className="mt-4 space-y-2">
+                {flaggedVideos.map((v) => (
+                  <div
+                    key={v.videoId}
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-background/40 p-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-white">{v.title}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {v.issues.length} issue{v.issues.length === 1 ? "" : "s"}
+                      </p>
+                    </div>
+                    <Badge variant={v.score >= 75 ? "success" : v.score >= 50 ? "warning" : "danger"}>
+                      {v.score}/100
+                    </Badge>
+                    <Button size="sm" variant="outline" onClick={() => openReview(v.videoId)}>
+                      <Play size={13} /> Watch
+                    </Button>
+                    <Link to={`/videos/${v.videoId}`}>
+                      <Button size="sm" variant="ghost">Details</Button>
+                    </Link>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={fixBusy === `video_metadata:${v.videoId}`}
+                      onClick={() => void quickFix("video_metadata", v.videoId)}
+                    >
+                      Quick fix metadata
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-3 text-sm text-emerald-300">No flagged videos — metadata looks clean.</p>
+            )}
+          </Card>
 
           {audit.monetizationReport && (
             <Card>
@@ -400,15 +633,23 @@ export default function ContentAudit() {
                   <div className="mt-2 space-y-2">
                     {audit.monetizationReport.duplicatePairs.slice(0, 8).map((p, i) => (
                       <div key={i} className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs">
-                        <p className="text-white">
-                          <Link to={`/videos/${p.videoAId}`} className="hover:underline">
-                            {p.videoATitle}
-                          </Link>{" "}
-                          ↔{" "}
-                          <Link to={`/videos/${p.videoBId}`} className="hover:underline">
-                            {p.videoBTitle}
-                          </Link>
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2 text-white">
+                          <button
+                            type="button"
+                            onClick={() => openReview(p.videoAId)}
+                            className="inline-flex items-center gap-1 text-left hover:underline"
+                          >
+                            <Play size={11} /> {p.videoATitle}
+                          </button>
+                          <span>↔</span>
+                          <button
+                            type="button"
+                            onClick={() => openReview(p.videoBId)}
+                            className="inline-flex items-center gap-1 text-left hover:underline"
+                          >
+                            <Play size={11} /> {p.videoBTitle}
+                          </button>
+                        </div>
                         <p className="mt-1 text-amber-300/90">
                           Title similarity {Math.round(p.titleSimilarity * 100)}% · Description similarity{" "}
                           {Math.round(p.descriptionSimilarity * 100)}% · {p.reasons.join(", ")}
@@ -450,12 +691,34 @@ export default function ContentAudit() {
                           <Badge variant={severityVariant[s.severity]}>{s.severity}</Badge>
                           <span className="font-medium text-white">{s.category}</span>
                         </div>
-                        <Link to={`/videos/${s.videoId}`} className="mt-1 block truncate text-foreground/85 hover:underline">
-                          {s.title}
-                        </Link>
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openReview(s.videoId)}
+                            className="inline-flex min-w-0 items-center gap-1 truncate text-xs font-medium text-white hover:underline"
+                          >
+                            <Play size={12} className="shrink-0" /> <span className="truncate">{s.title}</span>
+                          </button>
+                          <Link to={`/videos/${s.videoId}`} className="text-[11px] text-primary hover:underline">
+                            Details
+                          </Link>
+                        </div>
                         <p className="mt-1 text-muted-foreground">Matched: {s.matchedTerms.join(", ")}</p>
                         <p className="mt-1 text-foreground/75">{s.explanation}</p>
                         <p className="mt-1 text-emerald-300/90">Fix: {s.action}</p>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Button size="sm" variant="outline" onClick={() => openReview(s.videoId)}>
+                            <Play size={12} /> Watch
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            loading={fixBusy === `video_metadata:${s.videoId}`}
+                            onClick={() => void quickFix("video_metadata", s.videoId)}
+                          >
+                            Quick fix metadata
+                          </Button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -519,6 +782,35 @@ export default function ContentAudit() {
                     </div>
                     <p className="mt-1.5 text-sm text-white">{issue.message}</p>
                     <p className="mt-1 text-xs text-emerald-300/90">Fix: {issue.fix}</p>
+                    {issue.videoId ? (
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <Button size="sm" variant="outline" onClick={() => openReview(issue.videoId as string)}>
+                          <Play size={12} /> Watch video
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          loading={fixBusy === `video_metadata:${issue.videoId}`}
+                          onClick={() => void quickFix("video_metadata", issue.videoId)}
+                        >
+                          Quick fix metadata
+                        </Button>
+                        <Link to={`/videos/${issue.videoId}`}>
+                          <Button size="sm" variant="ghost">Details</Button>
+                        </Link>
+                      </div>
+                    ) : issue.code.startsWith("channel_") ? (
+                      <div className="mt-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          loading={fixBusy === "channel_branding:"}
+                          onClick={() => void quickFix("channel_branding")}
+                        >
+                          Quick fix channel profile
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -589,14 +881,31 @@ export default function ContentAudit() {
                 <div className="mt-3 space-y-2">
                   {audit.unusualText.findings.slice(0, 10).map((f, i) => (
                     <div key={`${f.videoId}-${i}`} className="rounded-lg border border-border bg-background/40 p-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Badge variant={severityVariant[f.issue.severity]}>{f.issue.severity}</Badge>
-                        <Link to={`/videos/${f.videoId}`} className="truncate text-sm font-medium text-white hover:underline">
-                          {f.title}
-                        </Link>
+                        <button
+                          type="button"
+                          onClick={() => openReview(f.videoId)}
+                          className="inline-flex min-w-0 items-center gap-1 truncate text-sm font-medium text-white hover:underline"
+                        >
+                          <Play size={12} className="shrink-0" /> <span className="truncate">{f.title}</span>
+                        </button>
                       </div>
                       <p className="mt-1 text-xs text-foreground/80">{f.issue.message}</p>
                       <p className="mt-0.5 text-xs text-emerald-300/90">Fix: {f.issue.fix}</p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <Button size="sm" variant="outline" onClick={() => openReview(f.videoId)}>
+                          <Play size={12} /> Watch
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          loading={fixBusy === `video_metadata:${f.videoId}`}
+                          onClick={() => void quickFix("video_metadata", f.videoId)}
+                        >
+                          Quick fix metadata
+                        </Button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -797,6 +1106,50 @@ export default function ContentAudit() {
             </div>
           )}
         </>
+      )}
+
+      {reviewVideo && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4"
+          onClick={() => setReviewVideo(null)}
+        >
+          <div
+            className="w-full max-w-3xl overflow-hidden rounded-2xl border border-border bg-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-4">
+              <p className="min-w-0 flex-1 truncate text-sm font-semibold text-white">
+                {reviewVideo.title}
+              </p>
+              <div className="flex items-center gap-2">
+                <a
+                  href={`https://www.youtube.com/watch?v=${reviewVideo.youtubeId}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs text-primary hover:underline"
+                >
+                  Open on YouTube
+                </a>
+                <Link to={`/videos/${reviewVideo.videoId}`} className="text-xs text-primary hover:underline">
+                  Details
+                </Link>
+                <Button size="sm" variant="ghost" onClick={() => setReviewVideo(null)}>
+                  <X size={14} /> Close
+                </Button>
+              </div>
+            </div>
+            <div className="aspect-video bg-black">
+              <iframe
+                title={reviewVideo.title}
+                src={`https://www.youtube.com/embed/${reviewVideo.youtubeId}?autoplay=1&rel=0`}
+                className="h-full w-full"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowFullScreen
+                referrerPolicy="strict-origin-when-cross-origin"
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

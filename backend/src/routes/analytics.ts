@@ -3,6 +3,7 @@ import { prisma } from "../lib/prisma.js";
 import { asyncHandler, HttpError } from "../middleware/error.js";
 import { requireAuth } from "../middleware/auth.js";
 import { computeAnalyticsInsights } from "../services/analyticsInsights.js";
+import { fetchVideoAggregateAnalytics } from "../services/youtube.js";
 
 const router = Router();
 
@@ -43,29 +44,57 @@ router.get(
     });
     const videoIds = videos.map((v) => v.id);
 
-    const [rows, analyticsAgg] = await Promise.all([
+    // Per-video aggregates straight from YouTube Analytics (dimensions=video),
+    // falling back to stored daily rows if the API is unavailable.
+    const topVideoYoutubeIds = [...videos]
+      .sort((a, b) => Number(b.viewCount) - Number(a.viewCount))
+      .slice(0, 100)
+      .map((v) => v.youtubeId);
+    const [rows, liveAgg] = await Promise.all([
       prisma.channelAnalytics.findMany({
         where: { channelId: channel.id, date: { gte: start, lte: end } },
         orderBy: { date: "asc" },
       }),
-      prisma.videoAnalytics.groupBy({
+      fetchVideoAggregateAnalytics(
+        channel.connectionId,
+        channel.youtubeId,
+        topVideoYoutubeIds,
+        start,
+        end,
+      ).catch(() => []),
+    ]);
+
+    const youtubeToDbId = new Map(videos.map((v) => [v.youtubeId, v.id]));
+    const aggMap = new Map<
+      string,
+      { ctr: number | null; retention: number | null; periodViews: number }
+    >();
+    for (const row of liveAgg) {
+      const ytId = (row as unknown as { video?: string }).video;
+      const dbId = ytId ? youtubeToDbId.get(ytId) : undefined;
+      if (!dbId) continue;
+      aggMap.set(dbId, {
+        ctr: row.impressionsCtr != null ? Number(row.impressionsCtr) : null,
+        retention: row.averageViewPercentage != null ? Number(row.averageViewPercentage) : null,
+        periodViews: Math.round(Number(row.views ?? 0)),
+      });
+    }
+
+    if (aggMap.size === 0 && videoIds.length) {
+      const analyticsAgg = await prisma.videoAnalytics.groupBy({
         by: ["videoId"],
         where: { videoId: { in: videoIds }, date: { gte: start, lte: end } },
         _avg: { impressionsCtr: true, averageViewPercentage: true },
         _sum: { views: true },
-      }),
-    ]);
-
-    const aggMap = new Map(
-      analyticsAgg.map((a) => [
-        a.videoId,
-        {
+      });
+      for (const a of analyticsAgg) {
+        aggMap.set(a.videoId, {
           ctr: a._avg.impressionsCtr ?? null,
           retention: a._avg.averageViewPercentage ?? null,
           periodViews: a._sum.views ?? 0,
-        },
-      ]),
-    );
+        });
+      }
+    }
 
     const series = rows.map((r) => ({
       date: r.date.toISOString().slice(0, 10),
@@ -124,7 +153,18 @@ router.get(
       rangeDays,
     });
 
-    res.json({ series, totals, videoPerformance, hasAnalytics: rows.length > 0, insights });
+    res.json({
+      series,
+      totals,
+      videoPerformance,
+      hasAnalytics: rows.length > 0,
+      channelStats: {
+        views: Number(channel.viewCount),
+        subscribers: Number(channel.subscriberCount),
+        videos: channel.videoCount,
+      },
+      insights,
+    });
   }),
 );
 

@@ -13,7 +13,7 @@ import { loadChannelAudit } from "../services/channelAudit.js";
 import { updateChannelMetadata, updateVideoMetadata } from "../services/youtube.js";
 import { parseKeywordList } from "../lib/keywords.js";
 import { sanitizeTags } from "../lib/tags.js";
-import { cleanTitle, cleanDescription } from "../services/contentAudit.js";
+import { cleanTitle, cleanDescription, auditVideo } from "../services/contentAudit.js";
 import { audit } from "../services/audit.js";
 import { z } from "zod";
 import { validate } from "../middleware/validate.js";
@@ -380,6 +380,203 @@ router.post(
         channelUpdated: applied.some((r) => r.scope === "channel"),
         videosUpdated: applied.filter((r) => r.scope === "video").length,
       },
+    });
+  }),
+);
+
+/** Quick-fix a single channel branding or video metadata issue with approval. */
+router.post(
+  "/:id/audit/quick-fix",
+  requireAuth,
+  requireVerified,
+  validate(
+    z.object({
+      fixType: z.enum(["channel_branding", "video_metadata"]),
+      videoId: z.string().min(1).optional(),
+      approved: z.literal(true),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const channel = await prisma.youTubeChannel.findFirst({
+      where: { id: req.params.id, userId: req.user!.id },
+      include: { connection: true },
+    });
+    if (!channel) throw new HttpError(404, "Channel not found");
+    if (channel.connection.revoked) {
+      throw new HttpError(422, "YouTube connection is revoked. Reconnect the channel first.");
+    }
+
+    const ctx = await buildChannelContext(channel.id);
+
+    if (req.body.fixType === "channel_branding") {
+      let description = "";
+      let keywordsList: string[] | undefined;
+      try {
+        const generated = await ai.generateChannelDescription(req.user!.id, ctx);
+        description = cleanDescription(generated.description);
+        keywordsList = parseKeywordList(generated.keywords.join(", "));
+      } catch (err) {
+        logger.warn({ err, channelId: channel.id }, "Channel quick fix AI failed; using deterministic cleanup");
+      }
+      if (!description) description = cleanDescription(channel.description ?? "");
+      if (description.length < 50) {
+        const topics = parseKeywordList(channel.keywords ?? "").slice(0, 5).join(", ");
+        description = cleanDescription(
+          `${channel.title} shares videos about ${topics || "our latest topics"}. Subscribe for new uploads and turn on notifications so you never miss a video.`,
+        );
+      }
+      const title = cleanTitle(channel.title) || channel.title;
+      const keywordsString =
+        keywordsList && keywordsList.length ? keywordsList.join(", ") : (channel.keywords ?? "");
+      const changed =
+        title !== channel.title ||
+        description !== (channel.description ?? "") ||
+        keywordsString !== (channel.keywords ?? "");
+      if (!changed) {
+        return res.json({ ok: true, unchanged: true, message: "Channel profile already looks clean." });
+      }
+      try {
+        await updateChannelMetadata(channel.connectionId, channel.youtubeId, {
+          ...(title !== channel.title ? { title } : {}),
+          ...(description !== (channel.description ?? "") ? { description } : {}),
+          ...(keywordsList && keywordsList.length ? { keywords: keywordsList } : {}),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "YouTube update failed";
+        throw new HttpError(502, `YouTube rejected the channel update: ${message}`);
+      }
+      await prisma.youTubeChannel.update({
+        where: { id: channel.id },
+        data: { title, description, keywords: keywordsString },
+      });
+      await audit("channel.quick_fix_applied", {
+        userId: req.user!.id,
+        metadata: { channelId: channel.id, fixType: "channel_branding" },
+        ipAddress: req.ip,
+      });
+      return res.json({
+        ok: true,
+        message: "Channel description and keywords updated on YouTube.",
+        channel: { id: channel.id, title },
+      });
+    }
+
+    if (!req.body.videoId) throw new HttpError(422, "videoId is required for video quick fix");
+    const video = await prisma.youTubeVideo.findFirst({
+      where: { id: req.body.videoId, channelId: channel.id },
+    });
+    if (!video) throw new HttpError(404, "Video not found");
+
+    const videoAudit = auditVideo({
+      id: video.id,
+      youtubeId: video.youtubeId,
+      title: video.title,
+      description: video.description,
+      tags: video.tags,
+      thumbnailUrl: video.thumbnailUrl,
+      publishedAt: video.publishedAt,
+      durationSeconds: video.durationSeconds,
+      viewCount: Number(video.viewCount),
+      likeCount: Number(video.likeCount),
+      commentCount: Number(video.commentCount),
+      privacyStatus: video.privacyStatus,
+      publishAt: video.publishAt,
+    });
+
+    let aiFix: { title: string; description: string; tags: string[] } | null = null;
+    try {
+      const fixes = await ai.generateAuditFixes(req.user!.id, ctx, {
+        channelAudit: {
+          videoScore: videoAudit.score,
+          issues: videoAudit.issues.slice(0, 10).map((i) => `${i.code}: ${i.message}`),
+        },
+        videos: [
+          {
+            videoId: video.id,
+            title: video.title,
+            description: (video.description ?? "").slice(0, 1000),
+            tags: video.tags,
+            score: videoAudit.score,
+            issues: videoAudit.issues.slice(0, 8).map((i) => `${i.code}: ${i.message}`),
+          },
+        ],
+      });
+      const found = fixes.videos.find((v) => v.videoId === video.id) ?? fixes.videos[0];
+      if (found) aiFix = { title: found.title, description: found.description, tags: found.tags };
+    } catch (err) {
+      logger.warn({ err, videoId: video.id }, "Video quick fix AI failed; using deterministic cleanup");
+    }
+
+    const title = cleanTitle(aiFix?.title ?? video.title) || video.title;
+    const tags = sanitizeTags(aiFix?.tags ?? video.tags, 15);
+    let description = cleanDescription(aiFix?.description ?? video.description ?? "");
+    if (!description) {
+      const topic = tags.slice(0, 5).join(", ");
+      description = cleanDescription(
+        `${video.title}${topic ? ` — covering ${topic}` : ""}.\n\nSubscribe for more videos from ${channel.title} and leave a comment below.`,
+      );
+    }
+
+    const titleChanged = title !== video.title;
+    const descChanged = description !== (video.description ?? "");
+    const tagsChanged = JSON.stringify(tags) !== JSON.stringify(video.tags);
+    if (!titleChanged && !descChanged && !tagsChanged) {
+      return res.json({ ok: true, unchanged: true, message: "Video metadata already looks clean." });
+    }
+
+    const before = { title: video.title, description: video.description, tags: video.tags };
+    const after = { title, description, tags };
+    const history = await prisma.optimizationHistory.create({
+      data: {
+        userId: req.user!.id,
+        videoId: video.id,
+        operation: "audit_quick_fix",
+        beforeValue: before as object,
+        afterValue: after as object,
+        status: "pending",
+      },
+    });
+
+    try {
+      await updateVideoMetadata(channel.connectionId, video.youtubeId, {
+        ...(titleChanged ? { title } : {}),
+        ...(descChanged ? { description } : {}),
+        ...(tagsChanged ? { tags } : {}),
+      });
+      await prisma.$transaction([
+        prisma.optimizationHistory.update({
+          where: { id: history.id },
+          data: { status: "success", youtubeResponse: { ok: true } },
+        }),
+        prisma.youTubeVideo.update({
+          where: { id: video.id },
+          data: {
+            ...(titleChanged ? { title } : {}),
+            ...(descChanged ? { description } : {}),
+            ...(tagsChanged ? { tags } : {}),
+            optimizationStatus: "optimized",
+          },
+        }),
+      ]);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "YouTube update failed";
+      await prisma.optimizationHistory.update({
+        where: { id: history.id },
+        data: { status: "failed", error: message },
+      });
+      throw new HttpError(502, `YouTube rejected the quick fix: ${message}`);
+    }
+
+    await audit("channel.quick_fix_applied", {
+      userId: req.user!.id,
+      metadata: { channelId: channel.id, videoId: video.id, fixType: "video_metadata" },
+      ipAddress: req.ip,
+    });
+    res.json({
+      ok: true,
+      message: "Video title, description and tags updated on YouTube.",
+      video: { id: video.id, title },
+      changed: { title: titleChanged, description: descChanged, tags: tagsChanged },
     });
   }),
 );

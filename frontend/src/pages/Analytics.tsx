@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Eye, Clock, UserPlus, TrendingUp, CalendarDays, BarChart3 } from "lucide-react";
+import { Eye, Clock, UserPlus, TrendingUp, CalendarDays, BarChart3, RefreshCw } from "lucide-react";
 import {
   AreaChart, Area, LineChart, Line, BarChart, Bar,
   XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
@@ -8,6 +8,7 @@ import {
 import { api, apiErrorMessage } from "@/lib/api";
 import { useChannels } from "@/hooks/useChannels";
 import { ChannelSelector } from "@/components/ChannelSelector";
+import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { StatCard } from "@/components/ui/score";
 import { Badge, EmptyState, Progress, Spinner } from "@/components/ui/misc";
@@ -98,6 +99,7 @@ interface AnalyticsData {
   totals: { views: number; watchTimeMinutes: number; netSubscribers: number };
   videoPerformance: Array<{ id: string; title: string; views: number; periodViews: number; ctr: number | null; retention: number | null }>;
   hasAnalytics: boolean;
+  channelStats?: { views: number; subscribers: number; videos: number };
   insights?: AnalyticsInsights;
 }
 
@@ -113,6 +115,9 @@ export default function Analytics({ focus }: { focus?: "timing" } = {}) {
   const [range, setRange] = useState(28);
   const [data, setData] = useState<AnalyticsData | null>(null);
   const [fetching, setFetching] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const autoSyncRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!activeId) return;
@@ -123,13 +128,39 @@ export default function Analytics({ focus }: { focus?: "timing" } = {}) {
           params: { range, tzOffset: -new Date().getTimezoneOffset() },
         });
         setData(data);
+        // Existing channels synced before the analytics fix have empty daily
+        // rows — auto-sync once so real data appears without manual steps.
+        if (!data.hasAnalytics && autoSyncRef.current !== activeId) {
+          autoSyncRef.current = activeId;
+          void syncAnalytics(true);
+        }
       } catch (err) {
         toast.error(apiErrorMessage(err));
       } finally {
         setFetching(false);
       }
     })();
-  }, [activeId, range]);
+  }, [activeId, range, refreshKey]);
+
+  async function syncAnalytics(auto = false) {
+    if (!activeId) return;
+    setSyncing(true);
+    try {
+      if (auto) toast.message("Syncing YouTube Analytics data…");
+      const { data } = await api.post(`/channels/${activeId}/sync`);
+      if (data.background) {
+        toast.message("Sync started — analytics will update shortly");
+        setTimeout(() => setRefreshKey((k) => k + 1), 5000);
+      } else {
+        toast.success("Channel data and analytics synced");
+        setRefreshKey((k) => k + 1);
+      }
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   if (loading) return <Spinner />;
   if (!channels.length) return <EmptyState title="No channel connected" description="Connect a channel to view analytics." />;
@@ -149,7 +180,10 @@ export default function Analytics({ focus }: { focus?: "timing" } = {}) {
               : "Real metrics from YouTube Analytics."}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" loading={syncing} onClick={() => void syncAnalytics(false)}>
+            <RefreshCw size={14} /> Sync analytics
+          </Button>
           <ChannelSelector channels={channels} activeId={activeId} onChange={setActiveId} />
           <div className="flex gap-1 rounded-lg border border-border p-1">
             {ranges.map((r) => (
@@ -175,10 +209,29 @@ export default function Analytics({ focus }: { focus?: "timing" } = {}) {
         />
       ) : (
         <>
+          {!data.hasAnalytics && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+              <p className="font-semibold">YouTube Analytics daily data is not synced for this range yet.</p>
+              <p className="mt-1 text-xs text-amber-200/80">
+                The numbers below use your real synced channel stats and video data. Click <strong>Sync analytics</strong> to fetch daily views, watch time and subscribers from YouTube Analytics.
+              </p>
+            </div>
+          )}
+
           <div className="grid gap-4 sm:grid-cols-3">
-            <StatCard label="Views" value={formatNumber(data.totals.views)} icon={<Eye size={18} />} hint={`last ${range} days`} />
-            <StatCard label="Watch time" value={`${formatNumber(Math.round(data.totals.watchTimeMinutes / 60))} hrs`} icon={<Clock size={18} />} />
-            <StatCard label="Net subscribers" value={formatNumber(data.totals.netSubscribers)} icon={<UserPlus size={18} />} />
+            {data.hasAnalytics ? (
+              <>
+                <StatCard label="Views" value={formatNumber(data.totals.views)} icon={<Eye size={18} />} hint={`last ${range} days`} />
+                <StatCard label="Watch time" value={`${formatNumber(Math.round(data.totals.watchTimeMinutes / 60))} hrs`} icon={<Clock size={18} />} hint={`last ${range} days`} />
+                <StatCard label="Net subscribers" value={formatNumber(data.totals.netSubscribers)} icon={<UserPlus size={18} />} hint={`last ${range} days`} />
+              </>
+            ) : (
+              <>
+                <StatCard label="Lifetime views" value={formatNumber(data.channelStats?.views ?? 0)} icon={<Eye size={18} />} hint="current channel total" />
+                <StatCard label="Current subscribers" value={formatNumber(data.channelStats?.subscribers ?? 0)} icon={<UserPlus size={18} />} hint="current channel total" />
+                <StatCard label="Videos" value={formatNumber(data.channelStats?.videos ?? 0)} icon={<Clock size={18} />} hint="published videos" />
+              </>
+            )}
           </div>
 
           {data.insights && (
@@ -268,17 +321,23 @@ export default function Analytics({ focus }: { focus?: "timing" } = {}) {
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">{data.insights.audienceNote}</p>
                   <div className="mt-3 space-y-2">
-                    {data.insights.audienceActiveDays.map((d) => (
-                      <div key={d.dayIndex}>
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-foreground/85">{d.day}</span>
-                          <span className="text-muted-foreground">
-                            {formatNumber(d.views)} views · {d.share}%
-                          </span>
+                    {data.insights.audienceActiveDays.some((d) => d.views > 0) ? (
+                      data.insights.audienceActiveDays.map((d) => (
+                        <div key={d.dayIndex}>
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-foreground/85">{d.day}</span>
+                            <span className="text-muted-foreground">
+                              {formatNumber(d.views)} views · {d.share}%
+                            </span>
+                          </div>
+                          <Progress value={d.share} className="mt-1" />
                         </div>
-                        <Progress value={d.share} className="mt-1" />
-                      </div>
-                    ))}
+                      ))
+                    ) : (
+                      <p className="rounded-lg border border-border bg-background/40 p-3 text-xs text-muted-foreground">
+                        No daily audience data yet. Click <strong>Sync analytics</strong> to fetch your daily views from YouTube Analytics.
+                      </p>
+                    )}
                   </div>
                 </Card>
 
@@ -400,53 +459,71 @@ export default function Analytics({ focus }: { focus?: "timing" } = {}) {
 
           <Card>
             <CardTitle>Views over time</CardTitle>
-            <div className="mt-4 h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={data.series}>
-                  <defs>
-                    <linearGradient id="viewsFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#4f7cff" stopOpacity={0.5} />
-                      <stop offset="100%" stopColor="#4f7cff" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1f2a44" />
-                  <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickFormatter={(v) => v.slice(5)} />
-                  <YAxis stroke="#64748b" fontSize={11} />
-                  <Tooltip contentStyle={tooltipStyle} />
-                  <Area type="monotone" dataKey="views" stroke="#4f7cff" strokeWidth={2} fill="url(#viewsFill)" name="Views" />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
+            {data.series.length > 0 ? (
+              <div className="mt-4 h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={data.series}>
+                    <defs>
+                      <linearGradient id="viewsFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#4f7cff" stopOpacity={0.5} />
+                        <stop offset="100%" stopColor="#4f7cff" stopOpacity={0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1f2a44" />
+                    <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickFormatter={(v) => v.slice(5)} />
+                    <YAxis stroke="#64748b" fontSize={11} />
+                    <Tooltip contentStyle={tooltipStyle} />
+                    <Area type="monotone" dataKey="views" stroke="#4f7cff" strokeWidth={2} fill="url(#viewsFill)" name="Views" />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="mt-4 flex h-40 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
+                No daily analytics yet. Click <strong className="mx-1">Sync analytics</strong> to load real YouTube data.
+              </div>
+            )}
           </Card>
 
           <div className="grid gap-4 lg:grid-cols-2">
             <Card>
               <CardTitle>Net subscribers</CardTitle>
-              <div className="mt-4 h-56">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data.series}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1f2a44" />
-                    <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickFormatter={(v) => v.slice(5)} />
-                    <YAxis stroke="#64748b" fontSize={11} />
-                    <Tooltip contentStyle={tooltipStyle} />
-                    <Bar dataKey="netSubscribers" fill="#a78bfa" radius={[4, 4, 0, 0]} name="Net subs" />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
+              {data.series.length > 0 ? (
+                <div className="mt-4 h-56">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={data.series}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1f2a44" />
+                      <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickFormatter={(v) => v.slice(5)} />
+                      <YAxis stroke="#64748b" fontSize={11} />
+                      <Tooltip contentStyle={tooltipStyle} />
+                      <Bar dataKey="netSubscribers" fill="#a78bfa" radius={[4, 4, 0, 0]} name="Net subs" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="mt-4 flex h-40 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
+                  Daily subscriber history will appear after syncing analytics.
+                </div>
+              )}
             </Card>
             <Card>
               <CardTitle>Average retention %</CardTitle>
-              <div className="mt-4 h-56">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data.series}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1f2a44" />
-                    <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickFormatter={(v) => v.slice(5)} />
-                    <YAxis stroke="#64748b" fontSize={11} domain={[0, 100]} />
-                    <Tooltip contentStyle={tooltipStyle} />
-                    <Line type="monotone" dataKey="averageViewPercentage" stroke="#34d399" strokeWidth={2} dot={false} name="Retention %" />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
+              {data.series.length > 0 ? (
+                <div className="mt-4 h-56">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={data.series}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1f2a44" />
+                      <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickFormatter={(v) => v.slice(5)} />
+                      <YAxis stroke="#64748b" fontSize={11} domain={[0, 100]} />
+                      <Tooltip contentStyle={tooltipStyle} />
+                      <Line type="monotone" dataKey="averageViewPercentage" stroke="#34d399" strokeWidth={2} dot={false} name="Retention %" />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="mt-4 flex h-40 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
+                  Daily retention history will appear after syncing analytics.
+                </div>
+              )}
             </Card>
           </div>
 
